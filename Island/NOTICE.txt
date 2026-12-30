@@ -1,0 +1,15 @@
+BrimDeck Lite 1.4.4-lite.5 | Windows x64 | unofficial personal build
+Modified from BrimDeck v1.4.4 by MoFeng2223 and contributors
+https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4
+Upstream commit 3c2494d965315427f25feaa84560073f6a4c19d6
+Apache License 2.0. See LICENSE and ThirdPartyNotices.txt. Upstream third-party
+notices are retained as a superset, including notices for omitted components.
+
+This build keeps the original WPF island, page transitions, usage, model details,
+pricing and monitor views. Unrelated pages, integrations, background services,
+the CLI and updater have been removed. Settings, price handling and the installer
+are modified. This is not an official release. No account data is bundled.
+
+The initial catalog is a local snapshot of per-token public OpenRouter API rates.
+https://openrouter.ai/api/v1/models
+Upstream pricing logic and manual model price overrides take precedence at runtime.

@@ -1,0 +1,152 @@
+using BrimDeck.Core;
+using UsageChecks;
+
+ImmersionChecks.Run();
+if (args is ["--immersion-only"]) return;
+
+// Local fixture tree only. Do not discover live sources, use the real desktop bridge or start the WPF host.
+var now = new DateTimeOffset(2024, 3, 31, 12, 0, 0, TimeSpan.Zero);
+DeckTime.Use("UTC");
+string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "usage-check-" + Guid.NewGuid().ToString("N")));
+var own = Directory.CreateDirectory(Path.Combine(root, "island")).FullName;
+DataHome.UseDefault(own);
+var codex = Directory.CreateDirectory(Path.Combine(root, "fixture-codex")).FullName;
+var session = Directory.CreateDirectory(Path.Combine(codex, "sessions")).FullName;
+var archive = Directory.CreateDirectory(Path.Combine(codex, "archived_sessions")).FullName;
+var ag = Directory.CreateDirectory(Path.Combine(root, "fixture-ag")).FullName;
+var oc = Directory.CreateDirectory(Path.Combine(root, "fixture-oc")).FullName;
+var agDb = Path.Combine(ag, "a.db");
+var ocDb = Path.Combine(oc, "b.db");
+File.WriteAllBytes(agDb, [1]);
+File.WriteAllBytes(ocDb, [2]);
+var paths = new DataLocations(codex, [ag], oc, ocDb);
+var desktop = new FixtureDesktop(ocDb, agDb, now);
+var mock = new FixtureHttp();
+using var http = new HttpClient(mock);
+using var source = new UsageService(desktop, paths, http, () => now);
+var today = now.Date;
+var ids = new HashSet<ProviderId> { ProviderId.Codex };
+var settings = new DeckSettings { UsagePage = true, Apps = [Entry(ProviderId.Codex)] };
+int checks = 0;
+static AppEntry Entry(ProviderId id) => new() { QuotaSource = id, UsageSource = id, Enabled = true };
+void Check(bool ok, string name)
+{
+    if (!ok) throw new InvalidOperationException("Failed: " + name);
+    checks++;
+}
+async Task<ProviderSnapshot> Read(DateTime? start = null) =>
+    (await source.RefreshAsync(settings, usageStart: start)).Single(s => s.Id == ProviderId.Codex);
+
+Check(!settings.LiveAccountQuota, "account requests disabled by default");
+string log = Path.Combine(session, "current.jsonl");
+string auth = Path.Combine(codex, "auth.json");
+string fakeAuth = "{\"tokens\":{\"access_token\":\"" + FixtureHttp.FakeToken + "\"}}";
+File.WriteAllText(auth, fakeAuth); // present even during the initial offline reads
+string first = Logs.Event(now.AddMinutes(-5), 1370);
+string repeated = Logs.Event(now.AddMinutes(-4), 1370);
+const string irrelevant = "{\"type\":\"message\",\"payload\":\"fixture-message-ignored\"}\n";
+File.WriteAllText(log, Logs.Context + first + repeated + irrelevant);
+var initial = await Read();
+Check(initial.UsageAvailable && initial.UsageComplete && initial.Entries.Count == 1, "repeated cumulative counters");
+var one = initial.Entries.Single();
+Check(one.Model == Logs.Model && one.Input == 200 && one.Output == 50 && one.CacheRead == 1100 &&
+      one.CacheWrite == 20 && one.Total == 1370, "cached input and reasoning not double-counted");
+Check(!initial.LiveQuota && initial.Quotas.Count == 2 &&
+      initial.Quotas.Single(q => q.Minutes == 300).Remaining == 72.5 &&
+      initial.Quotas.Single(q => q.Minutes == 10080).Remaining == 29, "local remaining quota pair");
+File.AppendAllText(log, Logs.Event(now.AddMinutes(-3), 2740));
+var next = await Read();
+Check(initial.Entries.Count == 1 && next.Entries.Count == 2 && next.Entries.Sum(t => t.Total) == 2740, "incremental append and immutable previous round");
+Check((await Read()).Entries.Count == 2, "unchanged log");
+File.WriteAllText(Path.Combine(archive, "fork.jsonl"), Logs.Context + first);
+Check((await Read()).Entries.Count == 2, "archived fork deduplication");
+
+// March 31, including the leap day before the month. A 30-day initial load cannot cover March 1.
+var days = new[] { 31, 30, 29, 7, 6 };
+string history = Logs.Context + string.Concat(days.Select((day, i) => Logs.Event(now.AddDays(-day), (i + 1) * 1370)));
+File.WriteAllText(Path.Combine(archive, "history.jsonl"), history);
+var recent = await Read();
+var month = new UsageDateRange(new DateTime(2024, 3, 1), today);
+var custom = new UsageDateRange(new DateTime(2024, 2, 29), new DateTime(2024, 3, 1));
+Check(recent.Entries.Count == 5 && ModelUsage.Filter([recent], ids, month).IncompleteProviders.Contains(ProviderId.Codex),
+      "30-day read marks an incomplete 31-day month");
+var extended = await Read(month.Start);
+var fullMonth = ModelUsage.Filter([extended], ids, month);
+Check(fullMonth.Entries.Count == 6 && fullMonth.IncompleteProviders.Count == 0, "month-to-date includes the first day");
+var full = await Read(custom.Start);
+Check(full.Entries.Count == 7 && full.UsageStart == custom.Start, "expanding history rereads earlier records");
+Check(ModelUsage.Filter([full], ids, custom).Entries.Count == 2, "custom interval includes leap day and both endpoints");
+foreach (var (daysBack, count) in new[] { (1, 2), (7, 3), (30, 5) })
+{
+    var result = ModelUsage.Filter([full], ids, UsageDateRange.Recent(daysBack, today));
+    Check(result.Rows.Count == 1 && result.Entries.Sum(t => t.Total) == count * 1370, $"recent {daysBack}-day history");
+}
+
+// Both native database readers are faked. No query opens SQLite, fetches credentials or starts an endpoint.
+settings.Apps.Add(Entry(ProviderId.OpenCode));
+settings.Apps.Add(Entry(ProviderId.Antigravity));
+var mixed = await source.RefreshAsync(settings);
+var open = mixed.Single(s => s.Id == ProviderId.OpenCode);
+var gravity = mixed.Single(s => s.Id == ProviderId.Antigravity);
+Check(open.UsageAvailable && open.UsageComplete && open.Entries.Count == 1 &&
+      open.Entries[0] is { Model: "oc-new", Total: 160, Output: 36, CacheRead: 20, CacheWrite: 4 },
+      "OpenCode table precedence, reasoning and cache");
+Check(gravity.UsageAvailable && gravity.UsageComplete && gravity.Entries.Count == 1 &&
+      gravity.Entries[0] is { Input: 42, Output: 17, CacheRead: 8, CacheWrite: 3, Total: 70 },
+      "Antigravity binary step parsing and deduplication");
+Check(desktop.Tables == 2 && desktop.Blobs == 1 && desktop.Discovery == 0 && desktop.Unexpected == 0,
+      "offline access limited to the intended history tables");
+Check(ModelUsage.Filter(mixed, new HashSet<ProviderId> { ProviderId.OpenCode, ProviderId.Antigravity },
+      UsageDateRange.Recent(1, today)).Entries.Sum(e => e.Total) == 230, "provider selection");
+Check(mock.Calls == 0, "no HTTP while account access is off");
+
+settings.Apps = [Entry(ProviderId.Codex)];
+settings.LiveAccountQuota = true;
+var live = await Read();
+Check(mock.Calls == 1 && mock.Codex == 1 && live.LiveQuota &&
+      live.Quotas.Single(q => q.Minutes == 300).Remaining == 78 &&
+      live.Quotas.Single(q => q.Minutes == 10080).Remaining == 57, "mocked account quota overrides local snapshot");
+Check(live.Entries.Count == recent.Entries.Count && File.ReadAllText(auth) == fakeAuth, "history retained and synthetic login unchanged");
+settings.LiveAccountQuota = false;
+var offline = await Read();
+Check(mock.Calls == 1 && !offline.LiveQuota && offline.Quotas.Single(q => q.Minutes == 300).Remaining == 72.5,
+      "disabling live quota returns to local-only data");
+
+// The price book, any persisted summaries and the fixture logs are under distinct test-owned directories.
+using var prices = new Pricing(own, http, () => now);
+Check(prices.ModelCount > 50, "bundled offline price catalog");
+await prices.RefreshAsync();
+Check(mock.Calls == 1, "automatic price refresh is offline");
+Check(prices.TrySetManual(Logs.Model, new TokenPrices(.000002m, .000009m, .0000002m, .000004m, .000005m), false, out _),
+      "set isolated manual prices");
+const decimal unit = .00115m; // 200 input, 50 output, 1,100 cache read and 20 cache write
+Check(prices.Estimate(one) == unit, "per-category price arithmetic");
+var costs = prices.Summarize(fullMonth.Entries);
+Check(costs.Amount == 6 * unit && costs.Estimated == 6 && costs.Unpriced == 0, "month price summary");
+var unknown = prices.Summarize([one with { Model = "fixture-unknown-no-price", ReportedCostUsd = 12m }]);
+Check(unknown.Amount == 0 && unknown.Unpriced == 1, "no invented price for an unknown model");
+var trend = UsageTrend.Points(full.Entries, month, false, items => prices.Summarize(items), now.DateTime);
+Check(trend.Count == 31 && trend.First().Tokens == 1370 && trend.Last().Tokens == 2740 &&
+      trend[3].Tokens == 0 && trend.Sum(p => p.Cost) == 6 * unit, "daily chart includes empty days");
+var hourly = UsageTrend.Points(full.Entries, UsageDateRange.Recent(1, today), true, items => prices.Summarize(items), now.DateTime);
+Check(hourly.Count == 13 && hourly[11].Tokens == 2740 && hourly[12].Tokens == 0, "hourly trend stops at current hour");
+
+var cacheFile = Path.Combine(own, UsageLastSeen.FileName);
+var cache = new UsageLastSeen(cacheFile, () => now);
+cache.Save([full], settings);
+var saved = cache.Load(settings).Single();
+Check(saved.LastSeenAt != null && !saved.LiveQuota && saved.Entries.Sum(e => e.Total) == full.Entries.Sum(e => e.Total) &&
+      prices.Summarize(saved.Entries).Amount == prices.Summarize(full.Entries).Amount, "restored daily totals marked stale");
+string json = File.ReadAllText(cacheFile);
+Check(!json.Contains(FixtureHttp.FakeToken) && !json.Contains("fixture-message-ignored") && !json.Contains("current.jsonl"),
+      "aggregate cache contains no fixture credentials, messages or path");
+Check(new UsageLastSeen(cacheFile, () => now.AddHours(25)).Load(settings).Count == 0, "old summary expires");
+await prices.RefreshAsync(force: true);
+Check(mock.Catalog == 1 && mock.Other == 0 && mock.Codex == 1 &&
+      prices.Estimate(one with { Model = "fixture/synthetic-model" }) == unit, "explicit anonymous public-catalog refresh only");
+Check(File.ReadAllText(auth) == fakeAuth && File.ReadAllText(log) == Logs.Context + first + repeated + irrelevant + Logs.Event(now.AddMinutes(-3), 2740)
+      && File.ReadAllBytes(agDb).SequenceEqual(new byte[] { 1 }) && File.ReadAllBytes(ocDb).SequenceEqual(new byte[] { 2 }),
+      "fixture inputs unchanged");
+Check(File.Exists(Path.Combine(own, "manual-model-prices.json")) && File.Exists(Path.Combine(own, "model-prices.json")),
+      "private price persistence");
+Console.WriteLine($"PASS  {checks} synthetic checks. Local-only reads, isolated writes, in-memory HTTP and SQLite substitutes.");
