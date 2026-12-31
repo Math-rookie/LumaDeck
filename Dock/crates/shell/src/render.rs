@@ -1016,7 +1016,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.left_out = vec![("MSEdge".into(), Aside::ClickThrough), ("Notes".into(), Aside::Asked)];
     st.active = 21;
     st.opened = st.wins.iter().map(|w| w.hwnd).collect();
-    st.attention.insert(61);
+    st.record_flash(crate::chat_hint::Flash { hwnd: 61, pid: 1 });
     // A red dot, the plainest badge there is.
     let round: Vec<u8> = (0..1024i32).flat_map(|i| if (i % 32 * 2 - 31).pow(2) + (i / 32 * 2 - 31).pow(2) < 900 { [60, 60, 230, 255] } else { [0; 4] }).collect();
     st.badges.insert(61, Bitmap::new(32, 32, round));

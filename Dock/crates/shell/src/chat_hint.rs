@@ -4,62 +4,105 @@ use crate::state::State;
 use smooth_platform::{util, wins};
 use std::time::{Duration, Instant};
 
+/// A taskbar flash is a request for attention, not proof of an unread
+/// message. Bind the target to its process as well as its window handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Flash {
+    pub hwnd: isize,
+    pub pid: u32,
+}
+
+impl Flash {
+    pub fn live(self) -> bool {
+        self.pid != 0 && wins::pid(util::hwnd(self.hwnd)) == self.pid
+    }
+}
+
+impl State {
+    // Keep one entry per window, newest first. Repeated shell pulses from
+    // the same window must not restart the expanded reminder.
+    pub(crate) fn record_flash(&mut self, flash: Flash) -> bool {
+        if self.attention.contains(&flash) {
+            return false;
+        }
+        self.attention.retain(|w| w.hwnd != flash.hwnd);
+        self.attention.insert(0, flash);
+        true
+    }
+}
+
+const PAGE: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Hint {
     pub wechat: bool,
     pub qq: bool,
+    pub windows: [Option<Flash>; PAGE],
+    pub more: usize,
     pub expanded: bool,
 }
 
 impl Hint {
+    pub(crate) fn count(self) -> usize {
+        usize::from(self.wechat) + usize::from(self.qq) + self.windows.iter().flatten().count() + usize::from(self.more > 0)
+    }
     pub fn size(self) -> (f32, f32) {
-        (
-            if self.wechat && self.qq {
-                77.0
-            } else if self.expanded {
-                144.0
+        let count = self.count();
+        let width = if self.expanded && count == 1 {
+            if self.windows[0].is_some() {
+                200.0
             } else {
-                40.0
-            },
-            40.0,
-        )
+                144.0
+            }
+        } else {
+            40.0 + 37.0 * count.saturating_sub(1) as f32
+        };
+        (width, 40.0)
     }
     pub fn contains(self, client: &str) -> bool {
         matches!(client, "wechat") && self.wechat || matches!(client, "qq") && self.qq
     }
+    fn includes_single(self, other: Hint) -> bool {
+        (other.wechat && self.wechat) || (other.qq && self.qq) || (other.windows[0].is_some() && self.windows.contains(&other.windows[0]))
+    }
 }
 
-// Never start a three-second countdown behind an app or a native banner.
-// A return from a brief hover keeps the previous deadline. Two pending apps
-// share the small pill immediately, and neither is reannounced on a click.
+// Don't count down behind a native banner or a fullscreen app. A single
+// pending item expands once. Returning from a group keeps the compact icon.
 #[derive(Default)]
 struct Timing {
-    shown: u8,
+    shown: Hint,
     until: Option<Instant>,
 }
 
 impl Timing {
-    fn update(&mut self, pending: u8, free: bool, now: Instant) -> Option<Hint> {
-        self.shown &= pending;
-        if self.shown == 0 || pending == 3 {
-            self.until = None;
-        }
-        if pending == 0 || !free {
+    fn update(&mut self, mut pending: Hint, free: bool, now: Instant) -> Option<Hint> {
+        let n = pending.count();
+        if n == 0 {
+            *self = Self::default();
             return None;
         }
-        if pending != self.shown && pending != 3 {
+        if !free {
+            return None;
+        }
+        if n > 1 {
+            self.until = None;
+        } else if !self.shown.includes_single(pending) {
             self.until = Some(now + Duration::from_secs(3));
         }
         self.shown = pending;
         self.until = self.until.filter(|&t| t > now);
-        Some(Hint { wechat: pending & 1 != 0, qq: pending & 2 != 0, expanded: self.until.is_some() })
+        pending.expanded = self.until.is_some();
+        Some(pending)
     }
 }
 
 #[derive(Default)]
 pub struct Controller {
     timing: Timing,
-    corner: Option<(isize, Instant, bool)>,
+    offset: usize,
+    newest: Option<Flash>,
+    corner: Option<(isize, f32, Instant, bool)>,
     fixture: Option<Fixture>,
 }
 
@@ -83,6 +126,14 @@ impl Controller {
         false
     }
 
+    // The private desktop test can acknowledge only its own synthetic
+    // foreground window. It never switches to an outside application.
+    pub fn flash_fixture(&self, flash: Flash) -> bool {
+        if !self.simulated() || !Fixture::window() || crate::immersion::fixture_window() != Some(flash.hwnd) {
+            return false;
+        }
+        std::fs::write(util::data_dir().join("chat-click.txt"), "flash").is_ok()
+    }
     pub fn click_fixture(&mut self, client: &str) -> bool {
         let Some(test) = &mut self.fixture else { return false };
         if test.signals.pending(client) && Fixture::window() {
@@ -93,23 +144,62 @@ impl Controller {
         true
     }
 
-    pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
+    pub fn next_page(&mut self) {
+        self.offset = self.offset.saturating_add(PAGE);
+    }
+
+    fn pending(&mut self, st: &State) -> Hint {
+        if !st.cfg.bar.badges {
+            self.offset = 0;
+            return Hint::default();
+        }
         let signals = self.fixture.as_ref().map_or(&st.signals, |f| &f.signals);
         let foreground = st.wins.iter().find(|w| w.hwnd == st.active && !w.minimized).and_then(|w| crate::chat::kind(&w.exe));
-        let wants = |name| st.cfg.bar.badges && signals.pending(name) && (self.simulated() || foreground != Some(name));
-        let pending = u8::from(wants("wechat")) | (u8::from(wants("qq")) << 1);
-        if pending == 0 || !eligible {
+        let wants = |name| signals.pending(name) && (self.simulated() || foreground != Some(name));
+        let mut hint = Hint { wechat: wants("wechat"), qq: wants("qq"), ..Default::default() };
+        // Select the newest outstanding window per app. An older one can
+        // return when the first is visited. Never infer a sender from a title.
+        let mut apps = std::collections::HashSet::new();
+        let mut windows = Vec::new();
+        for &flash in &st.attention {
+            let Some(w) = st.wins.iter().find(|w| w.hwnd == flash.hwnd && w.pid == flash.pid) else { continue };
+            let Some(id) = st.owner.get(&w.hwnd) else { continue };
+            if (w.hwnd == st.active && !w.minimized) || crate::chat::kind(&w.exe).is_some() || st.chat_client(id).is_some() {
+                continue;
+            }
+            if st.away.contains(&w.hwnd) || st.cfg.alerts.muted.contains(id) || crate::acts::desktop_companion(&w.exe) || crate::acts::desktop_companion(id) {
+                continue;
+            }
+            if apps.insert(id) {
+                windows.push(flash);
+            }
+        }
+        if self.offset >= windows.len() || self.newest != windows.first().copied() {
+            self.offset = 0;
+        }
+        self.newest = windows.first().copied();
+        hint.more = windows.len().saturating_sub(PAGE);
+        for (slot, &flash) in hint.windows.iter_mut().zip(windows.iter().cycle().skip(self.offset).take(windows.len().min(PAGE))) {
+            *slot = Some(flash);
+        }
+        hint
+    }
+
+    pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
+        let pending = self.pending(st);
+        if pending.count() == 0 || !eligible {
             self.corner = None;
             return (self.timing.update(pending, false, now), None);
         }
-        let (_, check, busy) = match self.corner {
-            Some(c) if c.0 == monitor && c.1 > now => c,
+        let width = Hint { expanded: true, ..pending }.size().0;
+        let (_, _, check, busy) = match self.corner {
+            Some(c) if c.0 == monitor && c.1 == width && c.2 > now => c,
             _ => {
-                let blocked = self.fixture.as_ref().map_or_else(|| wins::chat_corner_busy(monitor) || (st.cfg.alerts.quiet_shared && smooth_platform::privacy::shared()), |f| f.busy);
-                (monitor, now + Duration::from_millis(450), blocked)
+                let blocked = self.fixture.as_ref().map_or_else(|| wins::chat_corner_busy(monitor, width) || (st.cfg.alerts.quiet_shared && smooth_platform::privacy::shared()), |f| f.busy);
+                (monitor, width, now + Duration::from_millis(450), blocked)
             }
         };
-        self.corner = Some((monitor, check, busy));
+        self.corner = Some((monitor, width, check, busy));
         let hint = self.timing.update(pending, !busy, now);
         let next = self.timing.until.filter(|&t| t > now).unwrap_or(check).min(check);
         (hint, Some(next))
@@ -179,19 +269,93 @@ impl Fixture {
 mod tests {
     use super::*;
 
+    fn flash(st: &mut State, app: &str, hwnd: isize) -> Flash {
+        let pid = hwnd as u32 + 10;
+        let item = Flash { hwnd, pid };
+        st.wins.push(wins::Win { hwnd, pid, title: "not a signal".into(), aumid: String::new(), exe: app.into(), monitor: 1, minimized: false });
+        st.owner.insert(hwnd, app.into());
+        assert!(st.record_flash(item));
+        item
+    }
+
+    #[test]
+    fn luma_attention_groups_and_validates_task_windows_without_titles() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.for_preview();
+        let mut c = Controller::default();
+        let a = flash(&mut st, "Codex.exe", 1);
+        let b = flash(&mut st, "Antigravity.exe", 2);
+        let d = flash(&mut st, "DeepSeek Harness.exe", 3);
+        let newer = flash(&mut st, "Codex.exe", 4);
+        assert!(!st.record_flash(d));
+        assert_eq!(c.pending(&st).windows, [Some(newer), Some(d), Some(b), None]);
+        // A closed window, a reused HWND, and a foreground task must not be offered.
+        st.owner.remove(&4);
+        st.wins[1].pid += 1;
+        st.active = 3;
+        assert_eq!(c.pending(&st).windows, [Some(a), None, None, None]);
+        flash(&mut st, "Weixin.exe", 5);
+        flash(&mut st, "QQ.exe", 6);
+        flash(&mut st, "LumaDeck.exe", 7);
+        st.cfg.alerts.muted.push("Codex.exe".into());
+        assert_eq!(c.pending(&st), Hint::default());
+        st.cfg.alerts.muted.clear();
+        st.cfg.bar.badges = false;
+        assert_eq!(c.pending(&st), Hint::default());
+        assert!(!st.cfg.reads_notifications() && !st.cfg.hides_banners());
+    }
+
+    #[test]
+    fn luma_flash_pages_make_all_pending_apps_reachable() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.for_preview();
+        let mut c = Controller::default();
+        let all: std::collections::HashSet<_> = (1..=9).map(|w| flash(&mut st, &format!("App{w}.exe"), w)).collect();
+        let first = c.pending(&st);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let page = c.pending(&st);
+            assert_eq!(page.more, 5);
+            assert_eq!(page.size(), (188.0, 40.0));
+            seen.extend(page.windows.into_iter().flatten());
+            c.next_page();
+        }
+        assert_eq!(all, seen);
+        assert_eq!(first, c.pending(&st));
+    }
+
+    #[test]
+    fn luma_flash_waits_for_space_and_does_not_reannounce_repeated_pulses() {
+        let mut t = Timing::default();
+        let now = Instant::now();
+        let a = Flash { hwnd: 44, pid: 77 };
+        let one = Hint { windows: [Some(a), None, None, None], ..Default::default() };
+        assert!(t.update(one, false, now).is_none());
+        let visible = now + Duration::from_secs(10);
+        assert_eq!(t.update(one, true, visible).unwrap().size(), (200.0, 40.0));
+        assert_eq!(t.update(one, true, visible + Duration::from_secs(3)).unwrap().size(), (40.0, 40.0));
+        let pair = Hint { qq: true, ..one };
+        assert_eq!(t.update(pair, true, visible + Duration::from_secs(4)).unwrap().size(), (77.0, 40.0));
+        assert!(!t.update(one, true, visible + Duration::from_secs(5)).unwrap().expanded);
+    }
+
+    fn chat(mask: u8) -> Hint {
+        Hint { wechat: mask & 1 != 0, qq: mask & 2 != 0, ..Default::default() }
+    }
+
     #[test]
     fn luma_chat_hint_quiet_until_free_and_collapses_once() {
         let mut t = Timing::default();
         let now = Instant::now();
         let at = |s| now + Duration::from_secs(s);
-        assert_eq!(t.update(1, false, now), None);
-        assert_eq!(t.update(1, true, at(25)).unwrap().size(), (144.0, 40.0));
-        assert!(t.update(1, true, at(27)).unwrap().expanded);
-        assert!(!t.update(1, true, at(28)).unwrap().expanded);
-        assert_eq!(t.update(1, false, at(29)), None);
-        assert!(!t.update(1, true, at(30)).unwrap().expanded);
-        assert_eq!(t.update(0, true, at(31)), None);
-        assert!(t.update(1, true, at(32)).unwrap().expanded);
+        assert_eq!(t.update(chat(1), false, now), None);
+        assert_eq!(t.update(chat(1), true, at(25)).unwrap().size(), (144.0, 40.0));
+        assert!(t.update(chat(1), true, at(27)).unwrap().expanded);
+        assert!(!t.update(chat(1), true, at(28)).unwrap().expanded);
+        assert_eq!(t.update(chat(1), false, at(29)), None);
+        assert!(!t.update(chat(1), true, at(30)).unwrap().expanded);
+        assert_eq!(t.update(chat(0), true, at(31)), None);
+        assert!(t.update(chat(1), true, at(32)).unwrap().expanded);
     }
 
     #[test]
@@ -199,13 +363,13 @@ mod tests {
         for (mask, left) in [(1, "wechat"), (2, "qq")] {
             let mut t = Timing::default();
             let now = Instant::now();
-            assert!(t.update(mask, true, now).unwrap().expanded);
-            let pair = t.update(3, true, now).unwrap();
+            assert!(t.update(chat(mask), true, now).unwrap().expanded);
+            let pair = t.update(chat(3), true, now).unwrap();
             assert_eq!(pair.size(), (77.0, 40.0));
             assert!(pair.contains("wechat") && pair.contains("qq") && !pair.contains("other"));
-            let single = t.update(mask, true, now).unwrap();
+            let single = t.update(chat(mask), true, now).unwrap();
             assert!(single.contains(left) && !single.expanded);
-            assert_eq!(t.update(0, true, now), None);
+            assert_eq!(t.update(chat(0), true, now), None);
         }
     }
 }

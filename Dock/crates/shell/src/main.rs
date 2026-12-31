@@ -6,6 +6,7 @@ mod chat;
 mod chat_hint;
 mod classic;
 mod clips;
+mod deck_settings;
 mod drop;
 mod guard;
 mod icons;

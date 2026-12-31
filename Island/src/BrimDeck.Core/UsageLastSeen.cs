@@ -305,7 +305,7 @@ public sealed class QuotaLevels
     public List<Notice> Update(DeckSettings settings, IReadOnlyList<ProviderSnapshot> snapshots, DateTimeOffset now)
     {
         var notices = new List<Notice>();
-        foreach (var entry in settings.EnabledApps)
+        foreach (var entry in settings.QuotaApps)
         {
             var source = DashboardUsage.Quota(entry, snapshots);
             foreach (var snapshot in source.AccountQuotas.Count > 0 ? source.AccountQuotas : [source])

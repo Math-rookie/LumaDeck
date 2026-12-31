@@ -391,7 +391,7 @@ public partial class MainWindow : Window
     private bool OffPeakChanged()
     {
         var now = DateTime.Now;
-        string state = string.Concat(Settings.EnabledApps.Select(app => app.IsOffPeak(now) ? '1' : '0'));
+        string state = string.Concat(Settings.QuotaApps.Select(app => app.IsOffPeak(now) ? '1' : '0'));
         if (state == _offPeakState) return false;
         _offPeakState = state;
         return true;
@@ -920,7 +920,7 @@ public partial class MainWindow : Window
         // A sync also updates the detailed usage page, even when nothing in the compact row changed.
         // Keep the existing carousels, text rasters and agents alive across those refreshes.
         if (Settings.ShowsSummary(EffectiveStyle) && EffectiveStyle != CompactStyle.Line
-            && (CompactQuotasChanged(Settings.EnabledApps, previous, snapshots) || OffPeakChanged() || CompactResetsChanged()))
+            && (CompactQuotasChanged(Settings.QuotaApps, previous, snapshots) || OffPeakChanged() || CompactResetsChanged()))
             RenderCompact();
         RenderUsage();
     }
@@ -1613,7 +1613,7 @@ public partial class MainWindow : Window
     }
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
-        _app.OpenSettings();
+        _app.OpenSettingsPage(SettingsWindow.IslandPage);
     }
     internal void ResetUsage()
     {

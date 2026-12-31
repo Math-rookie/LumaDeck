@@ -28,6 +28,7 @@ public partial class App : Application
     private RegisteredWaitHandle? _listener = null;
     private TrayIcon? _tray = null;
     private SettingsWindow? _settingsWindow;
+    internal UpdateManager? Updates { get; private set; }
     private readonly DispatcherTimer _save = new() { Interval = TimeSpan.FromMilliseconds(400) };
     public DeckSettings Settings { get; private set; } = new();
     public SettingsStore Store { get; private set; } = null!;
@@ -79,10 +80,12 @@ public partial class App : Application
             new RoutedEventHandler((sender, _) => PanelTheme.Text((System.Windows.Controls.ContextMenu)sender, ((System.Windows.Controls.ContextMenu)sender).PlacementTarget)));
         Resources[SystemParameters.VerticalScrollBarWidthKey] = 7.0;
         bool indicatorPipe = e.Args.Length == 5 && e.Args[4] == "--indicator-pipe";
-        if ((e.Args.Length != 4 && !indicatorPipe) || e.Args[0] != "--parent" || !int.TryParse(e.Args[1], out int pid)
+        bool settingsPipe = e.Args.Length == 5 && e.Args[4] is "--deck" or "--deck-hidden";
+        if ((e.Args.Length != 4 && !indicatorPipe && !settingsPipe) || e.Args[0] != "--parent" || !int.TryParse(e.Args[1], out int pid)
             || !int.TryParse(e.Args[2], out _gap) || _gap is < 0 or > 16 || e.Args[3] is not ("0" or "1"))
         { Shutdown(); return; }
         UsageEnabled = e.Args[3] == "1";
+        UserHidden = settingsPipe && e.Args[4] == "--deck-hidden";
         try
         {
             _parent = System.Diagnostics.Process.GetProcessById(pid);
@@ -145,6 +148,12 @@ public partial class App : Application
 
         _ = WatchOwner();
         if (indicatorPipe && Console.IsOutputRedirected) StartIndicatorPipe();
+        if (settingsPipe)
+        {
+            StartSettingsPipe();
+            Updates = UpdateManager.ForInstalledCopy(UpdateNotice.ShowReady);
+            if (Updates != null) _ = Updates.StartAsync();
+        }
         _ = ReadActions();
     }
     private System.Diagnostics.Process? _parent;
@@ -217,6 +226,18 @@ public partial class App : Application
             while(!Exiting) {
                 var line=await Task.Run(()=>lines.ReadLine());
                 if(line==null || line=="quit")break;
+                if (line == "settings") { OpenSettingsPage(SettingsWindow.GeneralPage); continue; }
+                if (line == "activate-settings")
+                {
+                    // A task switch must not navigate, rebuild the page, or reopen a closed window.
+                    if (_settingsWindow is { IsVisible: true } existing) BringSettingsForward(existing);
+                    continue;
+                }
+                if (line.StartsWith("snapshot ", StringComparison.Ordinal))
+                {
+                    _settingsWindow?.ApplySnapshot(line[9..]);
+                    continue;
+                }
                 if (Immersion.Update(line))
                 {
                     foreach (var deck in Decks.ToList()) deck.ApplySettings();
@@ -240,19 +261,21 @@ public partial class App : Application
         }catch(IOException){}
         if(!Exiting) ExitApplication();
     }
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string name);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out int owner);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr h,uint msg,IntPtr a,IntPtr b);
-    internal void OpenLumaSettings()
+    // Every change goes back to the owning process. No second TOML writer,
+    // network request, or public window message can set a Dock preference.
+    private StreamWriter? _settingsPipe;
+    private void StartSettingsPipe()
     {
-        var h = FindWindow("LumaDeckHost",Path.GetDirectoryName(DataHome.Root)!);
-        GetWindowThreadProcessId(h,out var owner);
-        if(h!=IntPtr.Zero && owner==_parent?.Id) {
-            _settingsWindow?.Close();
-            PostMessage(h,RegisterWindowMessage("LumaDeckCall"),new IntPtr(1),IntPtr.Zero);
-        }
+        _settingsPipe = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
     }
+
+    internal void SendSetting(string command)
+    {
+        try { _settingsPipe?.WriteLine(command); }
+        catch (IOException) { _settingsWindow?.SaveStatus("底栏连接已断开，请重新打开 LumaDeck。", true); }
+    }
+
+    internal void OpenLumaSettings() => OpenSettingsPage(SettingsWindow.GeneralPage);
     internal void Step(Action step)
     {
         try { step(); }
@@ -287,25 +310,46 @@ public partial class App : Application
         Resources["PinSourceName"] = Loc.T("固定显示", "Pin");
         Resources["UnpinSourceName"] = Loc.T("取消固定", "Unpin");
     }
-    public void OpenSettings() => ShowSettings(false);
+    public void OpenSettings() => OpenSettingsPage(SettingsWindow.IslandPage);
     private void ShowFromRelaunch()
     {
         if (Exiting) return;
 
         OpenSettings();
     }
-    private void ShowSettings(bool update, bool notes = false)
+    internal void OpenSettingsPage(int page)
     {
         if (_settingsWindow is null)
         {
-            _settingsWindow = new SettingsWindow(this);
+            _settingsWindow = new SettingsWindow(this, page);
             // What the window built is garbage once it closes: given back like a panel's after it collapses.
-            _settingsWindow.Closed += (_, _) => { _settingsWindow = null; DirectTextRenderer.ReleaseImages(); };
+            _settingsWindow.Closed += (_, _) =>
+            {
+                SendSetting("closed");
+                _settingsWindow = null;
+                DirectTextRenderer.ReleaseImages();
+            };
             _settingsWindow.Show();
             if (Store.LoadWarning is { } warning) _settingsWindow.SaveStatus(warning, true);
         }
-        if (_settingsWindow.WindowState == WindowState.Minimized) _settingsWindow.WindowState = WindowState.Normal;
-        _settingsWindow.Activate();
+        else _settingsWindow.FocusPage(page);
+        BringSettingsForward(_settingsWindow);
+        var handle = new System.Windows.Interop.WindowInteropHelper(_settingsWindow).Handle;
+        SendSetting($"opened {handle.ToInt64()}");
+    }
+
+    private static void BringSettingsForward(SettingsWindow window)
+    {
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        // Activate alone can leave an already active dispatcher window behind another app.
+        // Raise it once on the owning thread, restoring its original stacking mode immediately.
+        bool pinned = window.Topmost;
+        try
+        {
+            window.Topmost = true;
+            window.Activate();
+        }
+        finally { window.Topmost = pinned; }
     }
     public void UpdateSettings(DeckSettings settings) => UpdateSettings(settings, DeckRefresh.All);
     internal void UpdateSettings(DeckSettings settings, DeckRefresh refresh)
@@ -316,7 +360,7 @@ public partial class App : Application
         bool sources = !Settings.EnabledApps.Select(a=>a.Id).SequenceEqual(settings.EnabledApps.Select(a=>a.Id));
         settings.Normalize();
         Restrict(settings);
-        sources |= settings.LiveAccountQuota != Settings.LiveAccountQuota;
+        sources |= settings.LiveAccountQuota != Settings.LiveAccountQuota || settings.ShowOpenCodeQuota != Settings.ShowOpenCodeQuota;
         Settings = settings;
         if (sources) InvalidateUsage();
         if (themeChanged)
@@ -338,7 +382,6 @@ public partial class App : Application
     internal DeckSettings SettingsFor(Guid? profile) => Settings;
     internal MemoryPlan MemoryPlan => MemoryPlan.For(Settings.MemoryMode);
     internal MainWindow PreviewDeck => Deck;
-    internal void OpenSettingsPage(int page) { OpenSettings(); _settingsWindow?.ShowPage(page); }
     internal void AssignDisplays() => Deck.Display = Displays.FirstOrDefault(d => d.Primary) ?? Displays.FirstOrDefault();
     internal void DisplaysChanged()
     {
@@ -538,7 +581,8 @@ public partial class App : Application
     public void ExitApplication()
     {
         if (Exiting) return;
-        Exiting = true; _usageCts.Cancel(); Lifetime.Cancel(); _settingsWindow?.RememberSize(); FlushSettings();
+        Updates?.Dispose();
+        Exiting = true; _usageCts.Cancel(); Lifetime.Cancel(); FlushSettings();
         _settingsWindow?.Hide();
         var decks = Decks.ToList();
         int waiting = decks.Count;
@@ -555,6 +599,7 @@ public partial class App : Application
 
         Exiting = true;
         _usageCts.Cancel(); Lifetime.Cancel();
+        Updates?.Dispose();
         if (_save.IsEnabled) FlushSettings();
         _tray?.Dispose();
         _listener?.Unregister(null);

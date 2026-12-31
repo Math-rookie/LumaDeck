@@ -1,0 +1,386 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:local="clr-namespace:BrimDeck">
+
+  <!-- These explicit styles belong only to the main Dock settings window. -->
+  <Style x:Key="DockFocus">
+    <Setter Property="Control.Template">
+      <Setter.Value>
+        <ControlTemplate>
+          <Border Margin="-2" CornerRadius="12" BorderBrush="{DynamicResource DockAccent}" BorderThickness="1.5"/>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="DockClose" TargetType="Button">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockDim}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Tile" Background="Transparent" CornerRadius="10">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockHover}"/>
+              <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsNav" TargetType="Button">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="Padding" Value="9,0"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Tile" CornerRadius="12" Background="Transparent" BorderBrush="Transparent" BorderThickness="2" Padding="{TemplateBinding Padding}">
+            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockHover}"/>
+            </Trigger>
+            <Trigger Property="Tag" Value="Selected">
+              <Setter TargetName="Tile" Property="Background" Value="Transparent"/>
+              <Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource DockAccent}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Tile" Property="Opacity" Value=".78"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsOutlineButton" TargetType="Button">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Height" Value="32"/>
+    <Setter Property="Padding" Value="14,0"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="Background" Value="{DynamicResource DockTrack}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource DockLine}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Tile" CornerRadius="14" Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                  Padding="{TemplateBinding Padding}">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                              ContentTemplateSelector="{x:Static local:InkCentredLabel.Selector}"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockHover}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockSelected}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- SegmentBorder owns the single moving selection behind the options. -->
+  <Style x:Key="SettingsSegment" TargetType="RadioButton">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="FontSize" Value="12.5"/>
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="Padding" Value="4,0"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockDim}"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Option" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="9.5">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Option" Property="Background" Value="{DynamicResource DockHover}"/>
+              <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Option" Property="Background" Value="Transparent"/>
+              <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+              <Setter Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsChoice" TargetType="RadioButton">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockDim}"/>
+    <Setter Property="FontSize" Value="12.5"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Tile" Background="{DynamicResource DockCard}" Padding="4"
+                  BorderBrush="Transparent" BorderThickness="2" CornerRadius="14">
+            <StackPanel>
+              <ContentPresenter HorizontalAlignment="Stretch"/>
+              <Grid Height="28" Margin="6,2,6,0">
+                <local:BrowserLabel Text="{TemplateBinding Tag}" Foreground="{TemplateBinding Foreground}"
+                                    FontSize="{TemplateBinding FontSize}" FontWeight="{TemplateBinding FontWeight}"
+                                    VerticalAlignment="Center" HorizontalAlignment="Center"/>
+              </Grid>
+            </StackPanel>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockHover}"/>
+              <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockSelected}"/>
+              <Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource DockAccent}"/>
+              <Setter Property="Foreground" Value="{DynamicResource DockAccent}"/>
+              <Setter Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Tile" Property="Opacity" Value=".80"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="DockSwitchFocus">
+    <Setter Property="Control.Template">
+      <Setter.Value>
+        <ControlTemplate>
+          <Border Margin="-2" Width="46" Height="28" HorizontalAlignment="Right" VerticalAlignment="Center"
+                  CornerRadius="14" BorderBrush="{DynamicResource DockAccent}" BorderThickness="1.5"/>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsToggle" TargetType="CheckBox">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockSwitchFocus}"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Padding" Value="12,0,0,0"/>
+    <Setter Property="local:SettingsMotion.Switch" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="CheckBox">
+          <DockPanel Background="Transparent">
+            <Grid DockPanel.Dock="Right" Width="42" Height="24" Margin="{TemplateBinding Padding}">
+              <Border x:Name="Track" Background="{DynamicResource DockTrack}" BorderBrush="{DynamicResource DockLine}"
+                      BorderThickness="1" CornerRadius="12"/>
+              <!-- Keep the 16 DIP travel of SettingsMotion and its reduced-motion path. -->
+              <Ellipse x:Name="Knob" Fill="{DynamicResource DockDim}" Width="17" Height="17"
+                       HorizontalAlignment="Left" VerticalAlignment="Center" Margin="4.5,0,0,0">
+                <Ellipse.RenderTransform><TranslateTransform x:Name="KnobShift"/></Ellipse.RenderTransform>
+              </Ellipse>
+            </Grid>
+            <ContentPresenter VerticalAlignment="Center"/>
+          </DockPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Track" Property="Background" Value="{DynamicResource DockAccent}"/>
+              <Setter TargetName="Track" Property="BorderThickness" Value="0"/>
+              <Setter TargetName="Knob" Property="Fill" Value="{DynamicResource DockAccentText}"/>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Track" Property="BorderBrush" Value="{DynamicResource DockDim}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Track" Property="Opacity" Value=".80"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".42"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- The thumb is part of the fill itself. Its width sets the same range
+       as the original 28 + (track width - 28) * progress calculation. -->
+  <Style x:Key="DockSliderPart" TargetType="RepeatButton">
+    <Setter Property="Focusable" Value="False"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="RepeatButton">
+          <Grid Background="Transparent">
+            <Border Margin="0,0,-14,0" CornerRadius="14,0,0,14" Background="{TemplateBinding Background}"
+                    IsHitTestVisible="False"/>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsSlider" TargetType="Slider">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="Focusable" Value="True"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Slider">
+          <Grid Background="Transparent">
+            <Border Background="{DynamicResource DockTrack}" CornerRadius="14"/>
+            <Track x:Name="PART_Track" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                   Value="{TemplateBinding Value}" Orientation="Horizontal">
+              <Track.DecreaseRepeatButton>
+                <RepeatButton Style="{StaticResource DockSliderPart}" Background="{DynamicResource DockAccent}"
+                              Command="Slider.DecreaseLarge"/>
+              </Track.DecreaseRepeatButton>
+              <Track.Thumb>
+                <Thumb Width="28" Height="28" Focusable="False">
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Grid Background="Transparent"><Ellipse Fill="{DynamicResource DockAccent}"/></Grid>
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+              <Track.IncreaseRepeatButton>
+                <RepeatButton Style="{StaticResource DockSliderPart}" Background="Transparent" Command="Slider.IncreaseLarge"/>
+              </Track.IncreaseRepeatButton>
+            </Track>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".42"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsField" TargetType="TextBox">
+    <Setter Property="Height" Value="34"/>
+    <Setter Property="Padding" Value="14,0"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="CaretBrush" Value="{DynamicResource DockAccent}"/>
+    <Setter Property="SelectionBrush" Value="{DynamicResource DockAccent}"/>
+    <Setter Property="Background" Value="{DynamicResource DockCard}"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="Field" CornerRadius="14" Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+            <ScrollViewer x:Name="PART_ContentHost" Style="{x:Null}" Focusable="False"
+                          HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource DockLine}"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource DockAccent}"/>
+              <Setter TargetName="Field" Property="Background" Value="{DynamicResource DockTrack}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="DockOption" TargetType="ComboBoxItem">
+    <Setter Property="local:ComboLists.Steady" Value="True"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="Padding" Value="10,6"/>
+    <Setter Property="Margin" Value="0,1"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ComboBoxItem">
+          <Border x:Name="Tile" CornerRadius="9" Background="Transparent" Padding="{TemplateBinding Padding}">
+            <ContentPresenter VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsSelected" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockSelected}"/>
+            </Trigger>
+            <Trigger Property="IsHighlighted" Value="True">
+              <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DockHover}"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key="SettingsCombo" TargetType="ComboBox">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource DockFocus}"/>
+    <Setter Property="Foreground" Value="{DynamicResource DockText}"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="Height" Value="32"/>
+    <Setter Property="MaxDropDownHeight" Value="272"/>
+    <Setter Property="ItemContainerStyle" Value="{StaticResource DockOption}"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ComboBox">
+          <Grid>
+            <Border x:Name="Field" Background="{DynamicResource DockTrack}" BorderBrush="{DynamicResource DockLine}"
+                    BorderThickness="1" CornerRadius="14"/>
+            <ToggleButton Focusable="False" Cursor="Hand"
+                          IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+              <ToggleButton.Template>
+                <ControlTemplate TargetType="ToggleButton">
+                  <Grid Background="Transparent">
+                    <Path Data="M 1,1 L 5,5 L 9,1" HorizontalAlignment="Right" VerticalAlignment="Center"
+                          Stroke="{DynamicResource DockDim}" StrokeThickness="1.5" StrokeStartLineCap="Round"
+                          StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="0,0,13,0"/>
+                  </Grid>
+                </ControlTemplate>
+              </ToggleButton.Template>
+            </ToggleButton>
+            <TextBlock Margin="14,0,30,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                       Text="{Binding SelectionBoxItem, RelativeSource={RelativeSource TemplatedParent}}"
+                       TextTrimming="CharacterEllipsis"/>
+            <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom"
+                   AllowsTransparency="True" Focusable="False">
+              <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" Margin="0,4"
+                      Background="{DynamicResource SettingsPopup}" BorderBrush="{DynamicResource DockLine}"
+                      BorderThickness="1" CornerRadius="14" Padding="5">
+                <ScrollViewer Style="{DynamicResource SettingsScrollViewer}" MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                              CanContentScroll="False" Focusable="False" PanningMode="VerticalOnly">
+                  <ItemsPresenter/>
+                </ScrollViewer>
+              </Border>
+            </Popup>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Field" Property="Background" Value="{DynamicResource DockHover}"/>
+            </Trigger>
+            <Trigger Property="IsDropDownOpen" Value="True">
+              <Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource DockAccent}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+</ResourceDictionary>

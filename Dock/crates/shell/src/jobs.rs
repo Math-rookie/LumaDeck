@@ -43,6 +43,8 @@ pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
 pub enum Msg {
+    /// Received only from the private stdout of our own settings window.
+    DeckSetting(u32, String),
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
@@ -68,7 +70,7 @@ pub enum Msg {
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
-    LocalQuota(Option<(u8, u8)>),
+    LocalQuota(crate::local_quota::Readings),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.

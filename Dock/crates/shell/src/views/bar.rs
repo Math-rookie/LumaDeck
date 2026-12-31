@@ -983,12 +983,14 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
     if network || sound || battery.is_some() || clock {
         f.add(STATUS_GAP, |ui, r| ui.p.fill(r.center(1.0, 19.0), 0.5, c.track));
     }
+    // One hit target and hover frame, sized to the indicators that actually fit.
+    let start = f.x;
+    let mut details = Vec::new();
     if network {
         f.add(STATUS_CELL, |ui, r| {
             let (glyph, ink, label) = dock_network_status(st, &c);
             ui.p.icon(glyph, r, 16.0, ink);
-            let tip = format!("{label}\n点击查看网络连接");
-            status_spot(ui, r, "网络", Act::Toggle(What::Widget(Island::Network)), label, tip);
+            details.push(label);
         });
     }
     if sound {
@@ -999,8 +1001,8 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
                 None => (g::VOLUME[0], c.dim, "音频不可用".to_owned()),
             };
             ui.p.icon(glyph, r, 16.0, ink);
-            let tip = format!("{label}\n点击打开音量面板");
-            status_spot(ui, r, "音量", Act::Toggle(What::Widget(Island::Status)), label, tip);
+            ui.out.speaker = Some(r.inset(1.0, 3.0));
+            details.push(label);
         });
     }
     if let Some(b) = battery {
@@ -1013,9 +1015,14 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
             if show_percent {
                 ui.center(&level, row, 12.0, 600, ink);
             }
-            let label = format!("电量 {level} · {}", super::quick::battery(b));
-            status_spot(ui, r, "电量", Act::None, label.clone(), label);
+            details.push(format!("电量 {level} · {}", super::quick::battery(b)));
         });
+    }
+    let group = f.since(start, 0.0);
+    if let Some(ui) = f.ui.as_deref_mut().filter(|_| !details.is_empty()) {
+        let detail = details.join("  ·  ");
+        let tip = format!("快捷设置  |  {detail}");
+        status_spot(ui, group, "快捷设置", Act::Toggle(What::Widget(Island::Status)), detail, tip);
     }
     if clock {
         f.add(clock_width, |ui, r| {
@@ -1224,10 +1231,17 @@ fn pill_detail(st: &State) -> String {
             words.push(format!("内存 {}", percent(part(st.stats.mem_used, st.stats.mem_total))));
         }
     }
-    if st.cfg.general.show_quota {
-        words.push(match st.local_quota {
+    let quotas = st.local_quota;
+    if st.cfg.general.show_quota && !quotas.codex_off {
+        words.push(match quotas.codex {
             Some((hours, week)) => format!("Codex 剩余 5 小时 {hours}% · 7 天 {week}%"),
             None => "Codex 暂无本地数据".to_string(),
+        });
+    }
+    if st.cfg.general.show_quota && !quotas.antigravity_off {
+        words.push(match quotas.antigravity {
+            Some(q) => format!("Antigravity 上次剩余 {}", format!("{} {}%", q.label(), q.remaining).trim()),
+            None => "Antigravity 暂无本地数据".to_string(),
         });
     }
     words.join(" · ")
@@ -1275,7 +1289,9 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
     });
     let meter_room = available - f.x - 15.0 - 9.0;
     let load = st.cfg.general.show_load && meter_room >= 148.0;
-    let quota = st.cfg.general.show_quota && meter_room >= if load { 222.0 } else { 74.0 };
+    let quotas = st.local_quota;
+    let quota_room = meter_room - if load { 148.0 } else { 0.0 };
+    let quota = st.cfg.general.show_quota && !(quotas.codex_off && quotas.antigravity_off) && quota_room >= 74.0;
     if load || quota {
         f.add(15.0, |ui, r| ui.p.fill(rect(r.x + 4.0, r.cy() - 10.0, 1.0, 20.0), 0.5, c.track));
     }
@@ -1285,7 +1301,24 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
         reading(f, "RAM", memory, violet);
     }
     if quota {
-        reading(f, "AI · 5h", st.local_quota.map(|(v, _)| v as f32 / 100.0), sky);
+        let codex = quotas.codex.map(|(v, _)| v as f32 / 100.0);
+        let gravity = quotas.antigravity.map(|q| q.remaining as f32 / 100.0);
+        if quota_room < 148.0 && !quotas.codex_off && !quotas.antigravity_off {
+            f.add(74.0, |ui, r| {
+                for (y, name, left, tint) in [(r.cy() - 16.0, "Codex", codex, mint), (r.cy(), "AG 上次", gravity, sky)] {
+                    let line = rect(r.x, y, r.w, 16.0);
+                    ui.text(name, line, 10.0, 600, tint);
+                    ui.right(&left.map_or_else(|| "—".into(), percent), line, 11.5, 600, c.text);
+                }
+            });
+        } else {
+            if !quotas.codex_off {
+                reading(f, "Codex", codex, mint);
+            }
+            if !quotas.antigravity_off {
+                reading(f, "AG 上次", gravity, sky);
+            }
+        }
     }
     f.gap(9.0);
 }
@@ -1353,11 +1386,15 @@ mod tests {
         st.stats.cpu = 1.0;
         st.stats.mem_used = 9;
         st.stats.mem_total = 10;
-        st.local_quota = Some((92, 53));
+        assert!(pill_detail(&st).contains("Antigravity 暂无本地数据"));
+        st.local_quota.codex = Some((92, 53));
+        st.local_quota.antigravity = Some(crate::local_quota::SavedQuota { remaining: 76, window: "5 小时", gemini: true });
         assert!(pill_detail(&st).contains("92%") && pill_detail(&st).contains("53%"));
+        assert!(pill_detail(&st).contains("Antigravity 上次剩余 Gemini 5 小时 76%"));
         assert_eq!(wide, width(&st));
         st.cfg.general.show_quota = false;
-        assert_eq!(wide - width(&st), 74.0);
+        assert_eq!(wide - width(&st), 148.0);
+        assert!(!pill_detail(&st).contains("Codex") && !pill_detail(&st).contains("Antigravity"));
         st.cfg.general.show_load = false;
         assert!(width(&st) < 140.0);
         assert!(!pill_detail(&st).contains("CPU"));
@@ -1573,15 +1610,21 @@ mod tests {
                 let dim = size(&st, &gfx, ctx, Island::Status);
                 assert_eq!(dim, (258.0, H));
                 let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
-                assert_eq!(o.spots.len(), 5);
+                assert_eq!(o.spots.len(), 3);
                 assert!(o.spots.windows(2).all(|x| x[0].r.right() <= x[1].r.x));
                 assert!(o.spots.iter().all(|s| matches!(s.alt, Act::Open(What::Menu(Menu::Bar))) && s.tip.is_some()));
                 assert!(matches!(o.spots[0].act, Act::Toggle(What::Widget(Island::Tray))));
-                assert!(matches!(o.spots[1].act, Act::Toggle(What::Widget(Island::Network))) && o.spots[1].detail.contains("有线网络"));
-                assert!(matches!(o.spots[2].act, Act::Toggle(What::Widget(Island::Status))) && o.spots[2].detail.contains("55%"));
-                assert!(matches!(o.spots[3].act, Act::None) && o.spots[3].detail.contains("100%"));
-                assert!(matches!(o.spots[4].act, Act::Toggle(What::Calendar)));
-                assert!(o.spots[4].r.right() <= dim.0);
+                let group = &o.spots[1];
+                assert!(matches!(group.act, Act::Toggle(What::Widget(Island::Status))));
+                assert!(group.detail.contains("有线网络") && group.detail.contains("55%") && group.detail.contains("100%"));
+                assert_eq!(group.glow, Some(11.0));
+                // One unbroken highlight including both joins and the percentage, excluding tray and calendar.
+                for x in [64.0, 80.0, 96.0, 112.0, 128.0, 157.0] {
+                    assert!(group.r.contains(x, 20.0));
+                    assert_eq!(o.speaker.unwrap().contains(x, 20.0), x == 96.0);
+                }
+                assert!(matches!(o.spots[2].act, Act::Toggle(What::Calendar)));
+                assert!(o.spots[2].r.right() <= dim.0);
             }
         }
         st.cfg.general.fusion = FusionLayout::Dock;
@@ -1591,16 +1634,57 @@ mod tests {
         let ctx = screen(880.0);
         let dim = size(&st, &gfx, ctx, Island::Status);
         let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
-        assert_eq!(o.spots.len(), 4);
-        assert_eq!(o.spots[1].detail, "网络状态不可用");
-        assert!(matches!(o.spots[1].act, Act::Toggle(What::Widget(Island::Network))));
-        assert_eq!(o.spots[2].detail, "音频不可用");
-        assert!(matches!(o.spots[2].act, Act::Toggle(What::Widget(Island::Status))));
+        assert_eq!(o.spots.len(), 3);
+        assert!(o.spots[1].detail.contains("网络状态不可用") && o.spots[1].detail.contains("音频不可用"));
+        assert!(matches!(o.spots[1].act, Act::Toggle(What::Widget(Island::Status))));
+        assert_eq!(o.spots[1].r.w, 62.0);
         for symbol in [Symbol::Sound, Symbol::Clock, Symbol::Network] {
             st.cfg.status.show(symbol, false);
         }
         st.cfg.for_preview();
         assert_eq!(size(&st, &gfx, ctx, Island::Status), (TRAY_WIDTH, H));
+    }
+
+    #[test]
+    fn luma_quick_group_fits_visible_icons_and_moves_only_the_speaker_wheel_zone() {
+        use super::*;
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.for_preview();
+        st.cfg.general.fusion = FusionLayout::Split;
+        crate::app::setup_quick_fixture(&mut st);
+        let gfx = smooth_compose::Gfx::fonts().unwrap();
+        let easel = Easel::new();
+        let indicators = [Symbol::Network, Symbol::Sound, Symbol::Battery];
+        for mask in 0u8..8 {
+            for (bit, &symbol) in indicators.iter().enumerate() {
+                st.cfg.status.show(symbol, mask & (1 << bit) != 0);
+            }
+            let ctx = Ctx { w: 900.0, ..screen(800.0) };
+            let o = easel.draw(&st, ctx, size(&st, &gfx, ctx, Island::Status), |ui| draw(ui, Island::Status));
+            assert_eq!(o.spots.len(), if mask == 0 { 2 } else { 3 });
+            assert_eq!(o.speaker.is_some(), mask & 2 != 0);
+            if mask == 0 {
+                continue;
+            }
+            let group = &o.spots[1];
+            assert!(matches!(group.act, Act::Toggle(What::Widget(Island::Status))));
+            let cells = mask.count_ones() + u32::from(mask & 4 != 0);
+            assert_eq!(group.r.w, cells as f32 * 32.0 - 2.0);
+            for i in 0..cells {
+                let x = 64.0 + i as f32 * 32.0;
+                assert!(group.r.contains(x, 20.0));
+                assert_eq!(o.speaker.is_some_and(|r| r.contains(x, 20.0)), mask & 2 != 0 && i == u32::from(mask & 1));
+            }
+        }
+        // At this width the battery remains but its percentage is hidden.
+        let ctx = Ctx { w: 600.0, ..screen(800.0) };
+        let dim = size(&st, &gfx, ctx, Island::Status);
+        assert_eq!(dim, (226.0, H));
+        let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
+        assert!(o.spots[1].r.contains(128.0, 20.0));
+        assert!(!o.spots[1].r.contains(157.0, 20.0));
+        assert!(o.spots[2].r.contains(157.0, 20.0));
     }
 
     #[test]

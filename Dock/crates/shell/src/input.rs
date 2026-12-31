@@ -18,7 +18,7 @@ use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_at, drop_index, move_item, Item, Seat};
 use smooth_core::start::{Drag, Target, Tile};
 use smooth_core::{rect, Rect};
-use smooth_platform::{keys, util, wins};
+use smooth_platform::{keys, power, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -29,6 +29,7 @@ pub enum PressTarget {
     App(String),
     One(String, isize),
     Window(isize),
+    Flash(crate::chat_hint::Flash),
     Close(isize),
     Label(String),
 }
@@ -38,6 +39,7 @@ fn press_target(act: &Act, label: &str) -> PressTarget {
         Act::App(id) => PressTarget::App(id.clone()),
         Act::One(id, hwnd) => PressTarget::One(id.clone(), *hwnd),
         Act::Window(hwnd) => PressTarget::Window(*hwnd),
+        Act::OpenFlash(flash) => PressTarget::Flash(*flash),
         Act::CloseWindow(hwnd) => PressTarget::Close(*hwnd),
         _ => PressTarget::Label(label.into()),
     }
@@ -163,8 +165,9 @@ impl App {
                         self.cancel(Tick::Reveal);
                     }
                 }
-                // Automatic checks only pretend to have a pointer, so Windows says it is not here.
-                if matches!(self.grab, Grab::None) && !self.run.hands_off && !self.dropping {
+                // On an inactive fixture desktop Windows immediately reports a leave.
+                // The fixture sends explicit moves outside to dismiss hover previews.
+                if matches!(self.grab, Grab::None) && !self.run.hands_off && !self.quick_fixture() && !self.dropping {
                     if let Some(n) = self.index(h) {
                         self.point(n, None);
                     }
@@ -555,7 +558,9 @@ impl App {
         }
         let opened = self.opened.take().filter(|_| button == Button::Left && !self.soft && self.panel().is_some());
         let spot = hit.and_then(|(slot, place)| self.screens[n].spot(slot, place?));
-        if opened.is_some_and(|(from, when)| clicked_again(from, self.pointer(), when.elapsed(), spot.is_none())) {
+        // Compare the two input events, even when no intervening mouse-move
+        // was delivered or a queued press has outlived the cursor position.
+        if opened.is_some_and(|(from, when)| clicked_again(from, (sx, sy), when.elapsed(), spot.is_none())) {
             return self.close(true);
         }
         // Dismiss only the top layer. The click must not launch an app behind the folder.
@@ -692,7 +697,7 @@ impl App {
                     Button::Left => {
                         let opens = matches!(spot.act, Act::Toggle(_));
                         self.act(spot.act.app().filter(|_| shift).cloned().map_or(spot.act, Act::NewWindow), at);
-                        self.opened = opens.then(|| (self.pointer(), Instant::now()));
+                        self.opened = opens.then(|| ((sx, sy), Instant::now()));
                     }
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
@@ -806,15 +811,36 @@ impl App {
         let v = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
         self.slide_to(s, v.clamp(0.0, 1.0));
     }
+    fn set_dock_volume(&mut self, level: u8) {
+        if self.quick_fixture() {
+            self.st.dock_sound = Some((level, level == 0));
+            self.dirty |= topic::SOUND;
+        } else {
+            self.dock_status.volume(level);
+        }
+    }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
         match s {
             // Mouse, touch, keyboard and accessibility go through this same gate.
             Slide::Volume => {
                 if self.panel() == Some(&What::Widget(Island::Status)) && self.st.dock_sound.is_some() && v.is_finite() {
-                    self.dock_status.volume((v.clamp(0.0, 1.0) * 100.0).round() as u8);
+                    self.set_dock_volume((v.clamp(0.0, 1.0) * 100.0).round() as u8);
                 }
             }
-            Slide::App(_) | Slide::Brightness(_) | Slide::Seek => {}
+            Slide::Brightness(monitor) => {
+                if self.panel() != Some(&What::Widget(Island::Status)) || !v.is_finite() || (*monitor != self.st.monitor && self.st.screens.len() != 1) {
+                    return;
+                }
+                let fixture = self.quick_fixture();
+                let Some(screen) = self.st.screens.iter_mut().find(|s| s.monitor == *monitor) else { return };
+                let level = v.clamp(0.0, 1.0);
+                // Keep the thumb under the pointer while the display driver catches up.
+                if fixture || self.to.light.send(power::Cmd::Set(*monitor, level)).is_ok() {
+                    screen.level = level;
+                    self.dirty |= topic::SOUND;
+                }
+            }
+            Slide::App(_) | Slide::Seek => {}
             Slide::Distance => self.set(|c| c.bar.distance = (Bar::DISTANCE_MAX * v).round()),
             Slide::IslandGap => self.set(|c| c.general.island_gap = c.general.island_gap_at(v)),
             // The slider itself would be another one in the middle of being dragged.
@@ -831,6 +857,9 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        if matches!(s, Slide::Brightness(_)) {
+            self.refresh_brightness();
+        }
         if matches!(s, Slide::Distance | Slide::IslandGap | Slide::Size) {
             self.later(Tick::Settled, 300);
         }
@@ -975,16 +1004,18 @@ impl App {
             return;
         }
         // Only an explicit gesture on the speaker or its volume slider controls playback.
-        let sound = place
-            .and_then(|p| self.screens[n].spot(slot, p))
-            .is_some_and(|(s, _)| matches!((&s.act, slot), (Act::Toggle(What::Widget(Island::Status)), Slot::Bar(Island::Status)) | (Act::Slide(Slide::Volume), Slot::Pop)));
+        let sound = match slot {
+            Slot::Bar(Island::Status) => self.screens[n].surface(slot).is_some_and(|s| s.page.out.speaker.zip(s.local(x, y)).is_some_and(|(r, (x, y))| r.contains(x, y))),
+            Slot::Pop => place.and_then(|p| self.screens[n].spot(slot, p)).is_some_and(|(s, _)| matches!(s.act, Act::Slide(Slide::Volume))),
+            _ => false,
+        };
         if sound {
             if let Some((level, _)) = self.st.dock_sound {
                 self.volume_turn = self.volume_turn.saturating_add(turn.delta);
                 let steps = self.volume_turn / 120;
                 if steps != 0 {
                     self.volume_turn %= 120;
-                    self.dock_status.volume((level as i32 + steps * 2).clamp(0, 100) as u8);
+                    self.set_dock_volume((level as i32 + steps * 2).clamp(0, 100) as u8);
                 }
             }
             return;

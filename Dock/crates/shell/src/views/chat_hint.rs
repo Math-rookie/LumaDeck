@@ -1,21 +1,33 @@
-//! Only the client and its pending flag reach this view.
+//! Show application identities, never a window title or notification body.
 use crate::chat_hint::Hint;
 use crate::state::{Act, State};
-use crate::ui::Ui;
+use crate::ui::{g, Ui};
 use smooth_compose::Bitmap;
 use smooth_core::color::{rgb, Color};
 use smooth_core::{rect, Rect};
 use smooth_platform::tray;
 use std::rc::Rc;
 
+fn visible(image: &Rc<Bitmap>) -> bool {
+    image.bgra.chunks_exact(4).any(|px| px[3] > 32)
+}
+
 /// Prefer the installed client's own artwork. A tray cache key is never a file path.
 fn picture(st: &State, client: &str) -> Option<Rc<Bitmap>> {
-    let visible = |image: &Rc<Bitmap>| image.bgra.chunks_exact(4).any(|px| px[3] > 32);
     if let Some(image) = st.chat_app(client).and_then(|app| st.icon(&app.id)).filter(visible) {
         return Some(image);
     }
     let icons = st.icons.borrow();
     st.tray.iter().enumerate().filter(|(_, item)| tray::chat_kind(item) == Some(client)).find_map(|(i, _)| icons.get(&format!("tray:{i}"))?.clone().filter(visible))
+}
+
+fn application(st: &State, hwnd: isize) -> (String, Option<Rc<Bitmap>>) {
+    let Some(id) = st.owner.get(&hwnd).filter(|id| !id.is_empty()) else { return ("应用".into(), None) };
+    let name = st.app_name(id);
+    let name = name.trim();
+    // An executable path or an invalid display name must not leak through the accessible label either.
+    let label = if name.is_empty() || name.contains(['\\', '/']) || name.chars().any(char::is_control) { "应用" } else { name };
+    (label.to_owned(), st.app_icon(id).filter(visible))
 }
 
 /// Keep the two clients recognizable even on the first frame while icons load.
@@ -54,9 +66,48 @@ fn fallback(ui: &Ui, r: Rect, client: &str) {
     }
 }
 
-pub fn draw(ui: &mut Ui, hint: Hint) {
+// Neighbouring icons are 37 DIPs apart. Split the touch targets exactly halfway between their centres.
+fn target(ui: &Ui, index: usize, count: usize) -> Rect {
     let a = ui.p.area();
-    let both = hint.wechat && hint.qq;
+    let edge = |i: usize| a.x + 1.5 + 37.0 * i as f32;
+    let left = if index == 0 { a.x } else { edge(index) };
+    let right = if index + 1 == count { a.right() } else { edge(index + 1) };
+    ui.fixed(rect(left, a.y, right - left, a.h), a)
+}
+
+fn item(ui: &mut Ui, index: usize, count: usize, expanded: bool, name: &str, image: Option<Rc<Bitmap>>, act: Act) {
+    let a = ui.p.area();
+    let x = a.x + 8.0 + 37.0 * index as f32;
+    let icon = ui.fixed(rect(x, a.cy() - 12.0, 24.0, 24.0), a);
+    if let Some(image) = image {
+        ui.p.image_fit(&image, icon, 1.0);
+    } else if let Act::OpenChat(client) = &act {
+        fallback(ui, icon, client);
+    } else {
+        ui.p.icon(g::WINDOW, icon, 19.0, ui.c.text);
+    }
+    if expanded && count == 1 {
+        // DirectWrite ellipsizes long application names within the reserved column.
+        let title = ui.fixed(rect(a.x + 38.0, a.y, a.w - 112.0, a.h), a);
+        let message = ui.fixed(rect(a.right() - 68.0, a.y, 60.0, a.h), a);
+        let chat = matches!(act, Act::OpenChat(_));
+        if chat {
+            ui.center(name, title, 14.0, 600, ui.c.text);
+        } else {
+            ui.text(name, title, 14.0, 600, ui.c.text);
+        }
+        ui.text(if chat { "有新消息" } else { "需要关注" }, message, 13.0, 400, ui.c.text.mix(ui.c.dim, 0.4));
+    } else {
+        let dot = ui.fixed(rect(x + 22.4, icon.y + 1.75, 0.0, 0.0), a);
+        ui.p.circle(dot.x, dot.y, 4.75, if ui.c.dark { rgb(0x243557) } else { rgb(0xe0ecff) });
+        ui.p.circle(dot.x, dot.y, 3.75, rgb(0xff5367));
+    }
+    ui.spot(target(ui, index, count), name, 20.0, act);
+}
+
+pub fn draw(ui: &mut Ui, hint: Hint) {
+    let count = hint.count();
+    let mut index = 0;
     let wechat = if hint.wechat { picture(ui.st, "wechat") } else { None };
     let qq = if hint.qq { picture(ui.st, "qq") } else { None };
     // Windows can return the same generic file icon for both clients.
@@ -65,33 +116,26 @@ pub fn draw(ui: &mut Ui, hint: Hint) {
         if !show {
             continue;
         }
-        let right = both && client == "qq";
-        let width = if both { a.w * 0.5 } else { a.w };
-        let hit = ui.fixed(rect(if right { a.cx() } else { a.x }, a.y, width, a.h), a);
-        let x = if right { a.right() - 32.0 } else { a.x + 8.0 };
-        let icon = ui.fixed(rect(x, a.cy() - 12.0, 24.0, 24.0), a);
-        if let Some(image) = image.filter(|_| !duplicate) {
-            ui.p.image_fit(&image, icon, 1.0);
-        } else {
-            fallback(ui, icon, client);
-        }
-        if hint.expanded && !both {
-            let title = ui.fixed(rect(a.x + 38.0, a.y, 32.0, a.h), a);
-            let message = ui.fixed(rect(a.x + 76.0, a.y, 60.0, a.h), a);
-            ui.center(name, title, 14.0, 600, ui.c.text);
-            ui.text("有新消息", message, 13.0, 400, ui.c.text.mix(ui.c.dim, 0.4));
-        } else {
-            let dot = ui.fixed(rect(x + 22.4, icon.y + 1.75, 0.0, 0.0), a);
-            ui.p.circle(dot.x, dot.y, 4.75, if ui.c.dark { rgb(0x243557) } else { rgb(0xe0ecff) });
-            ui.p.circle(dot.x, dot.y, 3.75, rgb(0xff5367));
-        }
-        ui.spot(hit, name, 20.0, Act::OpenChat(client));
+        item(ui, index, count, hint.expanded, name, image.filter(|_| !duplicate), Act::OpenChat(client));
+        index += 1;
+    }
+    for flash in hint.windows.into_iter().flatten() {
+        let (name, image) = application(ui.st, flash.hwnd);
+        item(ui, index, count, hint.expanded, &name, image, Act::OpenFlash(flash));
+        index += 1;
+    }
+    if hint.more > 0 {
+        let hit = target(ui, index, count);
+        let label = format!("+{}", hint.more);
+        ui.center(&label, hit, if hint.more < 100 { 13.0 } else { 11.0 }, 600, ui.c.text);
+        ui.spot(hit, &label, 20.0, Act::MoreFlashes);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_hint::Flash;
     use crate::ui::tests::{screen, state, Easel};
 
     #[test]
@@ -113,7 +157,7 @@ mod tests {
         let easel = Easel::new();
         for (client, name) in [("wechat", "微信"), ("qq", "QQ")] {
             for expanded in [false, true] {
-                let hint = Hint { wechat: client == "wechat", qq: client == "qq", expanded };
+                let hint = Hint { wechat: client == "wechat", qq: client == "qq", expanded, ..Default::default() };
                 let dim = hint.size();
                 assert_eq!(dim, (if expanded { 144.0 } else { 40.0 }, 40.0));
                 let out = easel.draw(&st, screen(1080.0), dim, |ui| draw(ui, hint));
@@ -132,7 +176,7 @@ mod tests {
     fn luma_chat_hint_pair_hits_only_the_corresponding_client() {
         let mut st = state();
         let easel = Easel::new();
-        let hint = Hint { wechat: true, qq: true, expanded: false };
+        let hint = Hint { wechat: true, qq: true, ..Default::default() };
         assert_eq!(hint.size(), (77.0, 40.0));
         for rtl in [false, true] {
             st.rtl = rtl;
@@ -143,6 +187,75 @@ mod tests {
                 let s = hits.next().unwrap();
                 assert!(matches!(s.act, Act::OpenChat(key) if key == client));
                 assert!(hits.next().is_none() && matches!(s.alt, Act::None) && s.tip.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn luma_chat_hint_flash_uses_only_application_identity() {
+        let mut st = state();
+        let easel = Easel::new();
+        let flash = Flash { hwnd: 42, pid: 73 };
+        let path = r"C:\Private\Apps\Editor.exe";
+        let name = "An application with a very long display name";
+        st.wins.push(smooth_platform::wins::Win { hwnd: flash.hwnd, pid: flash.pid, exe: path.into(), title: "Private document".into(), aumid: String::new(), minimized: true, monitor: 0 });
+        st.owner.insert(flash.hwnd, path.into());
+        st.names.insert(path.into(), name.into());
+        let image = Bitmap::new(1, 1, vec![10, 20, 30, 255]);
+        st.icons.borrow_mut().insert(path.into(), Some(image.clone()));
+        assert!(Rc::ptr_eq(&application(&st, flash.hwnd).1.unwrap(), &image));
+        for expanded in [true, false] {
+            let hint = Hint { windows: [Some(flash), None, None, None], expanded, ..Default::default() };
+            assert_eq!(hint.size(), (if expanded { 200.0 } else { 40.0 }, 40.0));
+            let out = easel.draw(&st, screen(1080.0), hint.size(), |ui| {
+                ui.p.shared().cut();
+                draw(ui, hint);
+                assert_eq!(ui.p.shared().cut().iter().any(|s| s == name), expanded);
+            });
+            assert_eq!(out.spots.len(), 1);
+            let s = &out.spots[0];
+            assert_eq!(s.r, rect(0.0, 0.0, hint.size().0, 40.0));
+            assert_eq!(s.label, name);
+            assert!(matches!(s.act, Act::OpenFlash(f) if f == flash));
+            assert!(s.tip.is_none() && s.detail.is_empty() && s.drag.is_none() && matches!(s.alt, Act::None));
+        }
+        st.icons.borrow_mut().insert(path.into(), Some(Bitmap::new(1, 1, vec![0; 4])));
+        for invalid in [path, "//server/private/app", " ", "unsafe\nlabel"] {
+            st.names.insert(path.into(), invalid.into());
+            let (label, icon) = application(&st, flash.hwnd);
+            assert_eq!(label, "应用");
+            assert!(icon.is_none());
+        }
+        st.owner.clear();
+        assert_eq!(application(&st, flash.hwnd).0, "应用");
+    }
+
+    #[test]
+    fn luma_chat_hint_mixed_targets_and_overflow_do_not_overlap() {
+        let mut st = state();
+        let easel = Easel::new();
+        let flashes = [11, 12, 13, 14].map(|hwnd| Flash { hwnd, pid: 71 });
+        let hint = Hint { wechat: true, qq: true, windows: flashes.map(Some), more: 3, expanded: false };
+        assert_eq!(hint.size(), (262.0, 40.0));
+        for rtl in [false, true] {
+            st.rtl = rtl;
+            let out = easel.draw(&st, screen(1080.0), hint.size(), |ui| draw(ui, hint));
+            assert_eq!(out.spots.len(), 7);
+            for (i, spot) in out.spots.iter().enumerate() {
+                assert!(spot.r.contains(20.0 + 37.0 * i as f32, 20.0));
+                assert!(spot.tip.is_none() && spot.detail.is_empty() && matches!(spot.alt, Act::None));
+                match i {
+                    0 => assert!(matches!(spot.act, Act::OpenChat("wechat"))),
+                    1 => assert!(matches!(spot.act, Act::OpenChat("qq"))),
+                    2..=5 => assert!(matches!(spot.act, Act::OpenFlash(f) if f == flashes[i - 2])),
+                    _ => {
+                        assert!(matches!(spot.act, Act::MoreFlashes));
+                        assert_eq!(spot.label, "+3");
+                    }
+                }
+            }
+            for half in 0..524 {
+                assert_eq!(out.spots.iter().filter(|s| s.r.contains(half as f32 * 0.5, 20.0)).count(), 1);
             }
         }
     }

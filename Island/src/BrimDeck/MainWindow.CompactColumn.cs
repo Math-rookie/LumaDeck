@@ -29,7 +29,7 @@ public partial class MainWindow
         var shape = Collapsed; _compactRendered = shape;
         double scale = CompactMusicLayout.SafeScale(shape.Scale), dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         double column = SnapDown(ColumnWidth(shape), dpi), room = SnapDown(CompactContentWidth(shape), dpi);
-        var apps = Settings.ShowsSummary(EffectiveStyle) ? Settings.EnabledApps : [];
+        var apps = _app.UsageEnabled && Settings.ShowsSummary(EffectiveStyle) ? Settings.QuotaApps : [];
 
         var layout = CompactMusicLayout.Calculate(10000, scale, false, apps.Count, false, 0, 0, false, 0, false, QuotaRing.Diameter(Settings.QuotaRingStyle));
         // One strip per reading, each alone on its line and centred in it. Each physical drive has a line of its own, its letters'

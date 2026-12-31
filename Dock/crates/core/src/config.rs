@@ -1140,7 +1140,7 @@ impl Default for General {
             show_load: true,
             show_quota: false,
             launcher_at_edge: false,
-            smart_immersion: false,
+            smart_immersion: true,
             replace_taskbar: true,
             win_key: true,
             alt_tab: true,
@@ -2097,7 +2097,8 @@ mod preview_tests {
     #[test]
     fn luma_immersion_preference_survives_updates_and_both_toggle_states() {
         let mut c = Config::parse("[general]\nlauncher_at_edge = true\n");
-        assert!(!c.general.smart_immersion);
+        assert!(Config::default().general.smart_immersion && c.general.smart_immersion);
+        assert!(!Config::parse("[general]\nsmart_immersion = false\n").general.smart_immersion);
         for enabled in [true, false] {
             c.general.smart_immersion = enabled;
             c = Config::parse(&c.text().unwrap());

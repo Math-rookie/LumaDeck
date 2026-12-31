@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 pub const DWELL_MS: u64 = 125;
 pub const EDGE_PX: i32 = 2;
+// Explorer may take several seconds to recreate its tray and work area at
+// sign-in or after Modern Standby. Never contend indefinitely with another bar.
+const RETRY_MS: [u64; 5] = [700, 1500, 3000, 6000, 9000];
 
 // Inactive desktop tests have no foreground input queue. Use the real window
 // on the test desktop and apply the same style and geometry checks to it.
@@ -24,6 +27,8 @@ pub struct Control {
     pub fixture: bool,
     lease: Option<Lease>,
     pub show_after_release: bool,
+    retries: usize,
+    healthy_since: Option<Instant>,
 }
 
 struct Lease {
@@ -39,6 +44,7 @@ pub enum Phase {
     Idle,
     Changing,
     Active,
+    Retrying(u64),
     Failed,
 }
 
@@ -87,11 +93,45 @@ impl Control {
         Self { fixture: std::env::var_os("LUMADECK_IMMERSION_FIXTURE").is_some_and(|v| v == "1"), ..Self::default() }
     }
 
+    pub fn reset_retries(&mut self) {
+        self.retries = 0;
+        self.healthy_since = None;
+    }
+
+    fn recover(&mut self, phase: Phase, enabled: bool, now: Instant) -> Phase {
+        if !enabled {
+            self.reset_retries();
+        } else if phase == Phase::Active {
+            // A brief acquisition followed by another failure must not create
+            // a never-ending cycle of hiding and restoring the taskbar.
+            if now.duration_since(*self.healthy_since.get_or_insert(now)) >= Duration::from_secs(30) {
+                self.retries = 0;
+            }
+        } else if phase == Phase::Failed {
+            self.healthy_since = None;
+            if self.engaged() {
+                // The child rejected the lease and is still restoring. Wait
+                // for it to exit before counting this as one failed attempt.
+                return Phase::Retrying(160);
+            }
+            if let Some(&delay) = RETRY_MS.get(self.retries) {
+                self.retries += 1;
+                return Phase::Retrying(delay);
+            }
+        }
+        phase
+    }
+
     /// Keep pumping shell messages while the guard checks and changes the work area.
-    pub fn poll(&mut self, active: bool, attached: Option<TrialBar>) -> Phase {
+    pub fn poll(&mut self, active: bool, attached: Option<TrialBar>, installed: bool) -> Phase {
         if self.fixture {
             return if active { Phase::Active } else { Phase::Idle };
         }
+        let phase = self.poll_once(active, attached);
+        self.recover(phase, active && installed, Instant::now())
+    }
+
+    fn poll_once(&mut self, active: bool, attached: Option<TrialBar>) -> Phase {
         if let Some(lease) = &mut self.lease {
             if !active {
                 lease.stop();
@@ -170,8 +210,37 @@ mod tests {
     #[test]
     fn luma_immersive_fixture_never_spawns_a_guard() {
         let mut control = Control { fixture: true, ..Default::default() };
-        assert_eq!(control.poll(true, None), Phase::Active);
-        assert_eq!(control.poll(false, None), Phase::Idle);
+        assert_eq!(control.poll(true, None, true), Phase::Active);
+        assert_eq!(control.poll(false, None, true), Phase::Idle);
         assert!(!control.engaged());
+    }
+
+    #[test]
+    fn luma_immersion_recovers_after_standby_without_an_unbounded_loop() {
+        let mut c = Control::default();
+        let t = Instant::now();
+        assert_eq!(c.recover(Phase::Active, true, t), Phase::Active);
+        for delay in RETRY_MS {
+            assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(delay));
+            assert_eq!(c.recover(Phase::Changing, true, t), Phase::Changing);
+            assert_eq!(c.recover(Phase::Active, true, t), Phase::Active);
+        }
+        assert_eq!(c.recover(Phase::Failed, true, t), Phase::Failed);
+        c.reset_retries();
+        assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(RETRY_MS[0]));
+        c.recover(Phase::Active, true, t);
+        let wake = t + Duration::from_secs(60);
+        c.recover(Phase::Active, true, wake);
+        assert_eq!(c.recover(Phase::Failed, true, wake), Phase::Retrying(RETRY_MS[0]));
+    }
+
+    #[test]
+    fn luma_immersion_never_retries_a_trial_or_a_cancelled_request() {
+        let mut c = Control::default();
+        let t = Instant::now();
+        assert_eq!(c.recover(Phase::Failed, false, t), Phase::Failed);
+        assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(RETRY_MS[0]));
+        assert_eq!(c.recover(Phase::Idle, false, t), Phase::Idle);
+        assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(RETRY_MS[0]));
     }
 }

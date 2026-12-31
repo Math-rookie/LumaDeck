@@ -288,7 +288,15 @@ public partial class MainWindow
         {
             _usageForm = "empty";
             var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            empty.Children.Add(UI.Fixed(Settings.UsagePage ? Loc.T("未选择应用", "No apps selected") : Loc.T("AI 用量已关闭", "AI usage is off"), 14, 20, Look.Secondary));
+            if (statistics.Count > 0)
+            {
+                empty.Children.Add(UI.Fixed("当前仅统计历史用量", 14, 20, Look.Secondary));
+                var history = Segmented([new("查看历史", "查看历史", false, () => OpenAllUsage(1, chart: false))], 12, 22, 12, centerText: true);
+                history.Margin = new Thickness(0, 12, 0, 0);
+                history.HorizontalAlignment = HorizontalAlignment.Center;
+                empty.Children.Add(history);
+            }
+            else empty.Children.Add(UI.Fixed(Settings.UsagePage ? Loc.T("未选择应用", "No apps selected") : Loc.T("AI 用量已关闭", "AI usage is off"), 14, 20, Look.Secondary));
             var openText = Loc.T("打开设置", "Open settings");
             var open = Segmented([new(openText, openText, false, () => _app.OpenSettingsPage(SettingsWindow.UsageSettingsPage))], 12, 22, 12, centerText: true);
             open.Margin = new Thickness(0, 12, 0, 0); open.HorizontalAlignment = HorizontalAlignment.Center;

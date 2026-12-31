@@ -33,7 +33,7 @@ public partial class MainWindow
 
         const bool media = false, showCover = false, equalizer = false, steadyText = false;
         const double fixedFace = 0, leastFace = 0;
-        var apps = Settings.ShowsSummary(EffectiveStyle) ? Settings.EnabledApps : [];
+        var apps = _app.UsageEnabled && Settings.ShowsSummary(EffectiveStyle) ? Settings.QuotaApps : [];
         var previousStrip = _compactStrip;
         var previousQuotaCarousel = _quotaCarousel;
         var previousStripCarousel = _stripCarousel;
@@ -224,7 +224,7 @@ public partial class MainWindow
     {
         if (!Settings.ShowsSummary(EffectiveStyle) || !Settings.ShowsQuotaDetails || !Settings.QuotaRingResets || EffectiveStyle == CompactStyle.Line)
             return false;
-        string state = CompactResetSignature(Settings.EnabledApps, DateTimeOffset.Now);
+        string state = CompactResetSignature(Settings.QuotaApps, DateTimeOffset.Now);
         if (state == _compactResetState) return false;
         _compactResetState = state;
         return true;

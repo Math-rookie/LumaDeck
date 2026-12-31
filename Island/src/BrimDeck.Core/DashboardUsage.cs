@@ -11,7 +11,7 @@ public static class DashboardUsage
     public static IReadOnlyList<DashboardColumn> Columns(DeckSettings settings, IReadOnlyList<ProviderSnapshot> snapshots)
     {
         var columns = new List<DashboardColumn>();
-        foreach (var entry in settings.EnabledApps)
+        foreach (var entry in settings.QuotaApps)
         {
             var quota = Quota(entry, snapshots);
             var usage = Find(snapshots, entry.UsageSource);

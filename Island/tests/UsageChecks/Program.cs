@@ -100,6 +100,37 @@ Check(ModelUsage.Filter(mixed, new HashSet<ProviderId> { ProviderId.OpenCode, Pr
       UsageDateRange.Recent(1, today)).Entries.Sum(e => e.Total) == 230, "provider selection");
 Check(mock.Calls == 0, "no HTTP while account access is off");
 
+// Both compact rings and expanded columns use a quota selection independent of local history.
+var preferences = new SettingsStore(Path.Combine(root, "quota-settings"));
+var defaults = preferences.Load();
+ProviderId[] usual = [ProviderId.Codex, ProviderId.Antigravity];
+Check(defaults.QuotaApps.Select(app => app.Id).SequenceEqual(usual) && !defaults.LiveAccountQuota &&
+      defaults.QuotaRingRemaining && !defaults.ShowOpenCodeQuota, "two default quota sources, account access off");
+var missing = DashboardUsage.Columns(defaults, [open]);
+Check(missing.Select(col => col.Quota.Id).SequenceEqual(usual) && missing.All(col => col.Quota.Metrics.Count == 0),
+      "an available OpenCode reading never replaces a missing quota");
+Check(DashboardUsage.Statistics(defaults, mixed).Single(row => row.Id == ProviderId.OpenCode).Entries.Count == 1,
+      "history remains available for a hidden quota");
+defaults.SetEnabled(ProviderId.Antigravity, false);
+var old = System.Text.Json.Nodes.JsonNode.Parse(preferences.Serialize(defaults))!.AsObject();
+old.Remove("ShowOpenCodeQuota");
+preferences.Write(old.ToJsonString());
+var upgraded = preferences.Load();
+Check(upgraded.QuotaApps.Select(app => app.Id).SequenceEqual([ProviderId.Codex]) && upgraded.Enabled(ProviderId.OpenCode),
+      "preference upgrade keeps disabled sources and does not opt into extra quotas");
+upgraded.SetEnabled(ProviderId.Codex, false);
+upgraded.LiveAccountQuota = true;
+var historyOnly = await source.RefreshAsync(upgraded);
+Check(upgraded.QuotaApps.Count == 0 && historyOnly.Single().Id == ProviderId.OpenCode &&
+      historyOnly.Single().UsageAvailable && desktop.Unexpected == 0 && mock.Calls == 0 && desktop.Discovery == 0,
+      "a history-only provider never opens credentials or sends requests");
+upgraded.LiveAccountQuota = false;
+upgraded.ShowOpenCodeQuota = true;
+preferences.Save(upgraded);
+var chosen = preferences.Load();
+Check(chosen.QuotaApps.Single().Id == ProviderId.OpenCode && DashboardUsage.Columns(chosen, mixed).Single().Quota.Id == ProviderId.OpenCode &&
+      !chosen.LiveAccountQuota, "explicit OpenCode display selection survives restart without granting account access");
+
 settings.Apps = [Entry(ProviderId.Codex)];
 settings.LiveAccountQuota = true;
 var live = await Read();

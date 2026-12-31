@@ -363,7 +363,8 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 Cmd::Device(id) => {
                     if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
                         let id = HSTRING::from(id);
-                        for role in [eConsole, eMultimedia, eCommunications] {
+                        // The output picker must not move a separately configured call device.
+                        for role in [eConsole, eMultimedia] {
                             let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
                         }
                     }

@@ -15,12 +15,16 @@ use smooth_platform::wins::Win;
 const PAD: f32 = 18.0;
 const TOP: usize = 6;
 const TRANSPORT: f32 = 44.0;
-/// A 224 × 126 picture with a narrow focus rim. DWM fits each source without stretching it.
-const RIM: f32 = 3.0;
-pub const PREVIEW: (f32, f32) = (224.0 + 2.0 * RIM, 126.0 + 2.0 * RIM);
-const CARD_GAP: f32 = 6.0;
-const CARD_STEP: f32 = PREVIEW.1 + CARD_GAP;
-const CARD_WIDTH: f32 = PREVIEW.0 + CARD_GAP;
+// A dragged window has its own backing. The Dock's live preview shares the glass edge.
+const DRAG_RIM: f32 = 3.0;
+const IMAGE: (f32, f32) = (224.0, 126.0);
+pub const PREVIEW: (f32, f32) = (IMAGE.0 + 2.0 * DRAG_RIM, IMAGE.1 + 2.0 * DRAG_RIM);
+const RIM: f32 = 0.5;
+const IMAGE_RADIUS: f32 = 9.0; // Matches the DWM clip in overlay.rs.
+pub(super) const PREVIEW_RADIUS: f32 = IMAGE_RADIUS + RIM;
+const CARD_GAP: f32 = 4.0;
+const CARD_STEP: f32 = IMAGE.1 + 2.0 * RIM;
+const CARD_WIDTH: f32 = IMAGE.0 + 2.0 * RIM;
 const WINDOW_ROW: f32 = 44.0;
 const MORE_PITCH: f32 = 54.0;
 const MORE_PAD: f32 = 10.0;
@@ -29,26 +33,77 @@ const MIN_CARD_STEP: f32 = 96.0;
 /// How many windows of an app stand next to each other: not so many that they cover the icon at an upright bar.
 fn abreast(st: &State, ctx: Ctx) -> usize {
     if st.cfg.bar.edge.upright() {
-        (((ctx.w - crate::layout::strip(st) - 36.0) / CARD_WIDTH) as usize).clamp(1, 4)
+        (((ctx.w - crate::layout::strip(st) - 36.0 + CARD_GAP) / (CARD_WIDTH + CARD_GAP)) as usize).clamp(1, 4)
     } else {
         // Allow narrower pictures on portrait displays and high-DPI screens.
         (((ctx.w - 36.0) / 168.0) as usize).clamp(1, 4)
     }
 }
 
+struct PreviewGrid {
+    size: (f32, f32),
+    cards: Vec<Rect>,
+}
+
+fn preview_grid(st: &State, ctx: Ctx, list: &[&Win], transport: bool) -> PreviewGrid {
+    let keys = if transport { TRANSPORT } else { 0.0 };
+    let limit = ((ctx.w - 16.0).max(1.0), ctx.h - 90.0 - keys);
+    let columns = abreast(st, ctx).min(list.len()).max(1);
+    let rows = list.len().max(1).div_ceil(columns);
+    // Gaps separate neighbours only. No empty cells or half gaps on the outside.
+    let slot = |space: f32, count: usize| ((space + CARD_GAP) / count as f32 - CARD_GAP).floor();
+    let step = slot(limit.1, rows).min(CARD_STEP);
+    if step < MIN_CARD_STEP {
+        return PreviewGrid { size: (460.0f32.min(limit.0), limit.1 + keys), cards: vec![] };
+    }
+    let pitch = slot(limit.0, columns).min(CARD_WIDTH);
+    let sources = list.iter().map(|w| smooth_platform::wins::preview_size(w).unwrap_or(IMAGE));
+    let mut grid = fit_previews(sources, columns, pitch, step);
+    if transport && grid.size.0 < 200.0 {
+        let width = 200.0f32.min(limit.0);
+        for card in &mut grid.cards {
+            card.x += (width - grid.size.0) * 0.5;
+        }
+        grid.size.0 = width;
+    }
+    grid.size.1 += keys;
+    grid
+}
+
+// The picture, hover rim and click target shrink together. Center each row
+// independently so a narrow window doesn't leave an empty 16:9 cell.
+fn fit_previews(sources: impl Iterator<Item = (f32, f32)>, columns: usize, pitch: f32, step: f32) -> PreviewGrid {
+    let padding = 2.0 * RIM;
+    let mut cards: Vec<_> = sources
+        .map(|(w, h)| {
+            let scale = ((pitch - padding) / w).min((step - padding) / h).max(0.0);
+            rect(0.0, 0.0, (w * scale).round().max(1.0) + 2.0 * RIM, (h * scale).round().max(1.0) + 2.0 * RIM)
+        })
+        .collect();
+    if cards.is_empty() {
+        return PreviewGrid { size: (pitch, step), cards };
+    }
+    let row_width = |row: &[Rect]| row.iter().map(|r| r.w).sum::<f32>() + (row.len() - 1) as f32 * CARD_GAP;
+    let width = cards.chunks(columns).map(row_width).fold(0.0, f32::max);
+    let mut y = 0.0;
+    for row in cards.chunks_mut(columns) {
+        let mut x = (width - row_width(row)) * 0.5;
+        let height = row.iter().map(|r| r.h).fold(0.0, f32::max);
+        for card in row {
+            card.x = x;
+            card.y = y + (height - card.h) * 0.5;
+            x += card.w + CARD_GAP;
+        }
+        y += height + CARD_GAP;
+    }
+    PreviewGrid { size: (width, y - CARD_GAP), cards }
+}
+
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, WEATHER + forecast(st, max) as f32 * FORECAST),
-        What::Windows(id) => {
-            let n = st.windows_on(id, ctx.monitor).len().max(1);
-            let most = abreast(st, ctx);
-            let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
-            let rows = n.div_ceil(most) as f32;
-            let height = (rows * CARD_STEP + 20.0 + keys).min(max);
-            let width = if rows * MIN_CARD_STEP > height - 20.0 - keys { 460.0 } else { n.min(most) as f32 * CARD_WIDTH + 20.0 };
-            (width.min((ctx.w - 16.0).max(1.0)), height)
-        }
+        What::Windows(id) => preview_grid(st, ctx, &st.windows_on(id, ctx.monitor), preview_player(st, id).is_some()).size,
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Gpu => (340.0, (PAD * 2.0 + 30.0 + 92.0 + CARD + st.stats.gpus.len().saturating_sub(1) as f32 * LINE + 34.0 + TOP as f32 * 38.0).min(max)),
@@ -93,7 +148,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Windows(id) => return app_windows(ui, id),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
-                preview(ui, w, ui.p.area(), None);
+                preview(ui, w, ui.p.area().inset(DRAG_RIM, DRAG_RIM), None);
             }
             return;
         }
@@ -715,37 +770,32 @@ fn app_windows(ui: &mut Ui, id: &str) {
     }
     let player = preview_player(st, id);
     if let Some(p) = player {
-        let keys = area.cut_bottom(TRANSPORT).offset(0.0, -10.0);
+        let keys = area.cut_bottom(TRANSPORT);
         let cmd = |b| Cmd::Preview(p.key, b);
         let toggle = if p.playing { Button::Pause } else { Button::Play };
         super::home::transport_keys(ui, keys, p.playing, p.can_prev.then(|| cmd(Button::Previous)), p.can_play_pause.then(|| cmd(toggle)), p.can_next.then(|| cmd(Button::Next)));
     }
-    let most = abreast(st, ui.ctx).min(list.len());
-    let rows = list.len().div_ceil(most);
-    let grid = area.inset(10.0, 10.0);
-    let step = (grid.h / rows as f32).min(CARD_STEP);
-    if step < MIN_CARD_STEP {
+    let grid = preview_grid(st, ui.ctx, &list, player.is_some());
+    if grid.cards.is_empty() {
         // A very large group still needs full-size targets. The body scrolls; DWM pictures do not.
-        ui.out.body = Some((grid, list.len() as f32 * WINDOW_ROW));
+        ui.out.body = Some((area.inset(10.0, 10.0), list.len() as f32 * WINDOW_ROW));
         return;
     }
-    let pitch = grid.w / most as f32;
-    for (n, w) in list.iter().enumerate() {
-        let r = rect(grid.x + (n % most) as f32 * pitch, grid.y + (n / most) as f32 * step, pitch, step).inset(CARD_GAP / 2.0, CARD_GAP / 2.0);
+    for (n, (w, r)) in list.iter().zip(grid.cards).enumerate() {
         // The title and minimized state belong to the accessible target, outside the picture.
-        window_target(ui, id, w, r, n);
-        preview(ui, w, r, player);
+        window_target(ui, id, w, r, n, PREVIEW_RADIUS);
+        preview(ui, w, preview_image(r, ui.p.scale), player);
     }
 }
 
 /// The whole tile switches windows. This edition does not offer to close other applications.
-fn window_target(ui: &mut Ui, id: &str, w: &Win, r: Rect, n: usize) -> String {
+fn window_target(ui: &mut Ui, id: &str, w: &Win, r: Rect, n: usize, radius: f32) -> String {
     let title = if w.title.trim().is_empty() { format!("{} · {}", ui.st.app_name(id), n + 1) } else { w.title.clone() };
     let on = w.hwnd == ui.st.active;
     if on {
-        ui.chosen(r, 15.0, 0.18);
+        ui.chosen(r, radius, 0.18);
     }
-    let target = ui.spot(r, &title, 15.0, Act::Window(w.hwnd));
+    let target = ui.spot(r, &title, radius, Act::Window(w.hwnd));
     target.role = Role::Radio(on);
     if w.minimized {
         target.detail = "已最小化，点击还原".into();
@@ -761,18 +811,24 @@ fn window_list_title(ui: &Ui, w: &Win, mut r: Rect, title: &str) {
     ui.text(title, r, 12.0, 400, ui.c.text);
 }
 
-fn preview(ui: &mut Ui, w: &Win, r: Rect, player: Option<&Player>) {
-    let shot = r.inset(RIM, RIM);
+// DWM snaps both edges to physical pixels. At low DPI a half-pixel inset
+// would disappear on one side and obscure the keyboard focus frame.
+fn preview_image(r: Rect, scale: f32) -> Rect {
+    let rim = RIM.max(1.0 / scale).min((r.w.min(r.h) - 1.0) * 0.5);
+    r.inset(rim, rim)
+}
+
+fn preview(ui: &mut Ui, w: &Win, shot: Rect, player: Option<&Player>) {
     if shot.w <= 0.0 || shot.h <= 0.0 {
         return;
     }
-    ui.plate(shot, 9.0, ui.c.card);
+    ui.plate(shot, IMAGE_RADIUS, ui.c.card);
     if w.minimized {
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
-                let side = (shot.h - 16.0).min(104.0);
+                let side = (shot.h - 16.0).min(shot.w).min(104.0);
                 let tint = music_color(ui.st);
-                ui.wash(shot, 9.0, tint, 0.08);
+                ui.wash(shot, IMAGE_RADIUS, tint, 0.08);
                 ui.p.image(&cover.1, shot.center(side, side), 10.0, 1.0);
                 return;
             }
@@ -793,7 +849,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         let icon = IconRef::App(id.clone());
         for (n, w) in st.windows_on(id, ui.ctx.monitor).into_iter().enumerate() {
             let r = a.cut_top(WINDOW_ROW).inset(2.0, 2.0);
-            let title = window_target(ui, id, w, r, n);
+            let title = window_target(ui, id, w, r, n, 15.0);
             let mut line = r.inset(10.0, 0.0);
             ui.picture(&icon, line.cut_left(32.0).center(24.0, 24.0));
             window_list_title(ui, w, line, &title);
@@ -903,7 +959,7 @@ mod tests {
             for (edge, off) in [(Edge::Left, 12.0), (Edge::Right, w - 12.0 - 38.0)] {
                 st.cfg.bar.edge = edge;
                 let s = size(&st, ctx, &what);
-                assert_eq!(s.0, cols as f32 * 236.0 + 20.0, "on {w}");
+                assert_eq!(s.0, cols as f32 * 225.0 + (cols - 1) as f32 * 4.0, "on {w}");
                 let (icon, r) = (rect(off, 900.0, 38.0, 38.0), crate::layout::above(&st, ctx, rect(off, 900.0, 38.0, 38.0), s, 10.0));
                 assert!(r.x >= icon.right() || r.right() <= icon.x, "{edge:?} on {w}: {r:?}");
             }
@@ -935,6 +991,52 @@ mod tests {
     }
 
     #[test]
+    fn luma_preview_frames_follow_portrait_landscape_and_mixed_window_sizes() {
+        let sizes = [(1760.0, 1240.0), (900.0, 1600.0), (2560.0, 1080.0), (900.0, 900.0), (1920.0, 1080.0)];
+        for columns in [1, 2, 4] {
+            let grid = fit_previews(sizes.into_iter(), columns, CARD_WIDTH, CARD_STEP);
+            assert_eq!(grid.cards.len(), sizes.len());
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                let shot = grid.cards[i].inset(RIM, RIM);
+                assert!((shot.w / shot.h / (w / h) - 1.0).abs() < 0.01);
+                assert!(shot.w <= 224.0 && shot.h <= 126.0);
+                assert!(shot.x >= RIM && shot.right() <= grid.size.0 - RIM);
+                assert!(shot.y >= RIM && shot.bottom() <= grid.size.1 - RIM);
+                let card = grid.cards[i];
+                assert!(grid.cards[..i].iter().all(|a| a.right() + CARD_GAP <= card.x || a.bottom() + CARD_GAP <= card.y));
+            }
+            // The longest row reaches both edges. Shorter rows stay centered.
+            for row in grid.cards.chunks(columns) {
+                assert_eq!(row[0].x, grid.size.0 - row.last().unwrap().right());
+            }
+            assert!(grid.cards.iter().any(|r| r.x == 0.0));
+            assert!(grid.cards.iter().any(|r| r.y == 0.0));
+            assert!(grid.cards.iter().any(|r| r.bottom() == grid.size.1));
+        }
+        let single = fit_previews([sizes[0]].into_iter(), 1, CARD_WIDTH, CARD_STEP);
+        assert_eq!(single.size, (180.0, 127.0));
+        assert_eq!(preview_image(single.cards[0], 2.0), rect(0.5, 0.5, 179.0, 126.0));
+    }
+
+    #[test]
+    fn luma_preview_uses_one_physical_pixel_at_normal_and_double_scale() {
+        use crate::surface::px;
+        let card = rect(0.0, 0.0, 225.0, 127.0);
+        assert_eq!(preview_image(card, 2.0), rect(0.5, 0.5, 224.0, 126.0));
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let shot = preview_image(card, scale);
+            assert_eq!(px(shot, scale), px(card, scale).inset(1.0, 1.0));
+            assert!((shot.w / shot.h / (16.0 / 9.0) - 1.0).abs() < 0.01);
+        }
+        let mut st = example();
+        let what = What::Windows("Player".into());
+        for corners in [0.0, 50.0, 100.0] {
+            st.cfg.look.corners = corners;
+            assert_eq!(crate::views::radius(&st, &what, (card.w, card.h)), 9.5);
+        }
+    }
+
+    #[test]
     fn luma_preview_centers_the_picture_and_keeps_the_title_on_the_accessible_target() {
         let easel = Easel::new();
         let mut st = example();
@@ -946,16 +1048,18 @@ mod tests {
             st.wins[0].title = title.to_owned();
             st.wins[0].minimized = minimized;
             let dim = size(&st, ctx, &what);
-            assert_eq!(dim, (256.0, 158.0));
+            assert_eq!(dim, (225.0, 127.0));
             let out = easel.draw(&st, ctx, dim, |ui| draw(ui, &what));
             assert!(out.body.is_none());
-            assert_eq!(out.thumbs, [(1, rect(16.0, 16.0, 224.0, 126.0))]);
+            assert_eq!(out.thumbs, [(1, rect(1.0, 1.0, 223.0, 125.0))]);
             let [target] = out.spots.as_slice() else { panic!("expected one window switch target") };
             assert!(matches!(target.act, Act::Window(1)));
             assert_eq!(target.label, title);
             assert_eq!(target.detail.contains("还原"), minimized);
             assert!(target.tip.is_none());
-            assert_eq!(target.r.inset(3.0, 3.0), out.thumbs[0].1);
+            assert_eq!(target.r, rect(0.0, 0.0, dim.0, dim.1));
+            assert_eq!(target.glow, Some(PREVIEW_RADIUS));
+            assert_eq!(preview_image(target.r, 1.0), out.thumbs[0].1);
         }
     }
 
@@ -982,7 +1086,8 @@ mod tests {
             for (handle, image) in &out.thumbs {
                 let card = out.spots.iter().find(|s| matches!(s.act, Act::Window(x) if x == *handle)).unwrap();
                 assert!(card.r.contains(image.cx(), image.cy()) && !card.label.is_empty());
-                assert_eq!(*image, card.r.inset(3.0, 3.0));
+                assert_eq!(*image, preview_image(card.r, 1.0));
+                assert_eq!(card.glow, Some(PREVIEW_RADIUS));
                 assert!(card.tip.is_none());
                 assert!(card.r.x >= 0.0 && card.r.right() <= w && card.r.y >= 0.0 && card.r.bottom() <= h);
                 assert_eq!(card.role, Role::Radio(*handle == 1));
@@ -1077,11 +1182,17 @@ mod tests {
         let mut ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1 };
         let what = What::Windows("Player".into());
         let height = size(&st, ctx, &what).1;
+        let out = Easel::new().draw(&st, ctx, size(&st, ctx, &what), |ui| draw(ui, &what));
+        let card = out.spots.iter().find(|s| matches!(s.act, Act::Window(1))).unwrap();
+        let button = out.spots.iter().find(|s| matches!(s.act, Act::Media(_))).unwrap();
+        assert!(button.r.y >= card.r.bottom() && button.r.bottom() <= height);
         st.cfg.home.media = false;
         assert_eq!(height, size(&st, ctx, &what).1 + TRANSPORT);
         st.cfg.home.media = true;
         ctx.h = 280.0;
-        assert_eq!(size(&st, ctx, &what).1, 190.0);
+        assert_eq!(size(&st, ctx, &what).1, 127.0 + TRANSPORT);
+        ctx.h = 260.0;
+        assert_eq!(size(&st, ctx, &what).1, ctx.h - 90.0);
     }
 
     #[test]

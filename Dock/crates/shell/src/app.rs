@@ -5,7 +5,6 @@ use crate::jobs::{self, Link, Loader, Msg};
 use crate::overlay::{floats, in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke, LEAP};
-use crate::ui::g;
 use crate::update::Answer;
 use crate::views::{self, bar, topic};
 use crate::win::{self, Call, Ev};
@@ -14,7 +13,7 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
@@ -277,10 +276,8 @@ pub struct App {
     pub dirty: u32,
     /// How many times something of the network was switched on or off.
     pub switched: u32,
-    /// Whether the audio thread keeps an eye on the microphones.
-    microphones: bool,
-    /// What the network thread keeps an eye on.
-    watched: net::Watch,
+    /// The speaker panel starts the radio, display and playback workers on first use.
+    quick_started: bool,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -358,8 +355,6 @@ pub struct App {
     looks: u32,
     /// The player whose sound moves the bars.
     listening: Option<String>,
-    /// Whether the volume of single programs can be seen.
-    mixing: bool,
     /// Songs whose words were asked for, `None` until there is an answer.
     songs: HashMap<String, Option<Vec<Song>>>,
     /// The song to ask for next.
@@ -391,8 +386,6 @@ pub struct App {
     pub theirs: crate::start::Theirs,
     /// What Windows shows the volume in, and whether the pill does it instead.
     bubble: (isize, smooth_core::bubble::Bubble),
-    /// Where the sound went when it was last heard of.
-    output: String,
     banner: smooth_core::banner::Banner,
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
@@ -472,6 +465,30 @@ fn imported_start_pins(st: &State, exported: &[smooth_core::tasks::Shortcut]) ->
     (!pins.0.is_empty()).then_some(pins)
 }
 
+/// Private desktop runs leave all three hardware command channels disconnected.
+pub(crate) fn setup_quick_fixture(st: &mut State) {
+    st.battery = Some(power::Battery { percent: 80, charging: false, plugged: false, saver: false, minutes: None });
+    st.dock_sound = Some((35, false));
+    st.dock_online = Some(os::dock_status::Network::wired_online());
+    st.screens = vec![power::Screen { monitor: st.monitor, level: 0.6 }];
+    st.sound = audio::Sound {
+        device: "speakers".into(),
+        volume: 0.35,
+        devices: vec![audio::Device { id: "speakers".into(), name: "扬声器".into(), headphones: false }, audio::Device { id: "headphones".into(), name: "蓝牙耳机".into(), headphones: true }],
+        ..Default::default()
+    };
+    st.net = net::Net {
+        online: true,
+        name: "LumaDeck Test".into(),
+        wireless: true,
+        bars: 4,
+        wifi: Some(true),
+        bluetooth: Some(true),
+        devices: vec![net::Bluetooth { name: "蓝牙耳机".into(), connected: true, battery: Some(80), kind: smooth_core::bluetooth::DeviceKind::Headphones, container: 1, audio: true }],
+        ..Default::default()
+    };
+}
+
 impl App {
     pub fn new(run: Run) -> Result<App> {
         std::fs::create_dir_all(util::data_dir()).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
@@ -526,8 +543,7 @@ impl App {
             shown: Shown::default(),
             dirty: topic::ALL,
             switched: 0,
-            microphones: false,
-            watched: Default::default(),
+            quick_started: false,
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -575,7 +591,6 @@ impl App {
             visible: true,
             looks: 0,
             listening: None,
-            mixing: false,
             songs: HashMap::new(),
             wish: String::new(),
             sings: false,
@@ -594,7 +609,6 @@ impl App {
             shots: Default::default(),
             theirs: Default::default(),
             bubble: Default::default(),
-            output: String::new(),
             banner: Default::default(),
             sketch: None,
             taking: None,
@@ -612,13 +626,16 @@ impl App {
             immersion: crate::immersion::Control::new(),
             quit: false,
         };
-        a.st.classic_open = a.classic.sync(&a.st.cfg.general);
+        a.st.classic_open = a.classic.sync(&a.st.cfg.general, &a.link);
         a.look();
         a.windows();
         a.build()?;
+        if a.quick_fixture() {
+            setup_quick_fixture(&mut a.st);
+        }
         // Observe ordinary window-list changes without registering as a taskbar.
         a.st.trial_toggle = a.trial_bar.is_some();
-        if a.immersion.fixture || (a.st.installed && a.st.cfg.general.smart_immersion) {
+        if (a.st.installed && a.st.cfg.general.smart_immersion) || (!a.st.installed && a.immersion.fixture) {
             a.st.smart_requested = true;
             a.after(Tick::Immersion, 0);
         }
@@ -840,7 +857,7 @@ impl App {
         } else if !self.waiting(Tick::ChatSignals) {
             self.after(Tick::ChatSignals, 0);
         }
-        if !self.shows(|i| i == Island::Status) {
+        if self.quick_fixture() || !self.shows(|i| i == Island::Status) {
             self.cancel(Tick::DockStatus);
         } else if !self.waiting(Tick::DockStatus) {
             self.after(Tick::DockStatus, 0);
@@ -868,16 +885,6 @@ impl App {
             self.after(Tick::Clock, 0);
         }
         self.look_at_devices();
-        let mixing = match self.panel() {
-            Some(What::Quick(Quick::Sound)) => true,
-            Some(What::Quick(Quick::Main)) => self.st.mixer,
-            Some(What::Home) => self.st.cfg.home.media && self.st.track.is_some(),
-            Some(What::Player) => true,
-            _ => false,
-        };
-        if mixing != std::mem::replace(&mut self.mixing, mixing) {
-            let _ = self.to.audio.send(audio::Cmd::Watch(mixing));
-        }
         let sings = self.sings();
         if sings && !self.sings {
             self.later(Tick::Line, 0);
@@ -960,7 +967,7 @@ impl App {
             }
             Tick::Immersion => self.sync_immersion(),
             Tick::DockStatus => {
-                if self.shows(|i| i == Island::Status) {
+                if !self.quick_fixture() && self.shows(|i| i == Island::Status) {
                     self.dock_status.refresh();
                     self.after(Tick::DockStatus, if self.st.cfg.bar.badges { 2000 } else { 4000 });
                 }
@@ -1139,6 +1146,9 @@ impl App {
             }
             Tick::Files | Tick::Towns | Tick::Rescan | Tick::Night => {}
             Tick::Devices => {
+                if !self.showing_devices() {
+                    return;
+                }
                 let _ = self.to.net.send(net::Cmd::Devices);
                 // A headset only tells its battery some time after it has connected.
                 let secs = if std::mem::take(&mut self.devices.fresh) { 15 } else { 600 };
@@ -1255,11 +1265,14 @@ impl App {
             Ev::Plugged => self.after(Tick::Drives, 500),
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
+                self.recover_immersion(800);
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
                     self.later(t, 8000);
                 }
-                let _ = self.to.net.send(net::Cmd::Refresh);
+                if matches!(self.panel(), Some(What::Widget(Island::Status) | What::Quick(Quick::Bluetooth))) {
+                    let _ = self.to.net.send(net::Cmd::Refresh);
+                }
                 self.device_came(3000);
                 self.power();
                 self.refresh_power();
@@ -1271,6 +1284,7 @@ impl App {
                 self.dirty |= topic::CLOCK;
                 if on {
                     self.after(Tick::Display, 1500);
+                    self.recover_immersion(1500);
                     self.after(Tick::Look, 0);
                     if self.st.cfg.alerts.any_agents() {
                         self.after(Tick::Agents, 0);
@@ -1298,14 +1312,15 @@ impl App {
                 let was = self.st.bright.replace(v);
                 smooth_platform::indicator::told(v, was.is_some_and(|b| b != v));
                 // The slider in the panel follows.
-                if matches!(self.panel(), Some(What::Quick(_))) && !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
-                    let _ = self.to.light.send(power::Cmd::Refresh);
-                }
+                self.refresh_brightness();
                 if was.is_none() {
                     self.dirty |= topic::VIEW;
                 }
             }
-            Ev::Explorer => self.after(Tick::Display, 400),
+            Ev::Explorer => {
+                self.after(Tick::Display, 400);
+                self.recover_immersion(800);
+            }
             Ev::Strip => {
                 for s in &mut self.screens {
                     s.check_strip(&self.st);
@@ -1322,7 +1337,10 @@ impl App {
                     self.set_immersion(true);
                 }
             }
-            Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
+            Ev::Call(Call::Show) => {
+                self.recover_immersion(0);
+                self.open(What::Settings(Page::General), None, None);
+            }
             Ev::Drop(h, load, at, files, pictures, text) => self.dropped(h, load, at, files, pictures, text),
             Ev::Drag(h, load, at) => self.dragged(h, load, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
@@ -1350,7 +1368,16 @@ impl App {
                 self.st.refresh_messages();
                 self.dirty |= topic::APPS | topic::TRAY;
             }
-            if self.st.owner.contains_key(&h) && self.st.attention.insert(h) {
+            // The first flash can arrive before the shell's window-created
+            // event. Resolve only live, taskbar-owned windows.
+            if !self.st.owner.contains_key(&h) && wins::stays(h) {
+                self.windows();
+            }
+            let root = wins::root_owner(h);
+            let h = if self.st.owner.contains_key(&h) { h } else { root };
+            let Some(w) = self.st.wins.iter().find(|w| w.hwnd == h) else { return };
+            let flash = crate::chat_hint::Flash { hwnd: h, pid: w.pid };
+            if h != wins::foreground() && flash.live() && self.st.record_flash(flash) {
                 self.dirty |= topic::APPS;
                 if let Some(id) = self.st.owner.get(&h).cloned() {
                     self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
@@ -1395,14 +1422,17 @@ impl App {
         self.cancel(Tick::Devices);
         self.look_at_devices();
     }
-    /// The rings for batteries hear at once who comes and goes. What is left in them is read now and then, while they are seen.
+    fn showing_devices(&self) -> bool {
+        self.quick_started && self.st.net.bluetooth == Some(true) && matches!(self.panel(), Some(What::Widget(Island::Status) | What::Quick(Quick::Bluetooth)))
+    }
+    /// Watch paired devices only while the panel can show them.
     fn look_at_devices(&mut self) {
-        let on = self.st.cfg.status.devices && self.visible;
+        let on = self.showing_devices();
         if on != self.devices.watched {
             (self.devices.watched, self.devices.next) = (on, Instant::now());
             let _ = self.to.net.send(net::Cmd::WatchDevices(on));
         }
-        if on && self.shows(|i| i == Island::Status) && !self.game {
+        if on {
             self.at(Tick::Devices, self.devices.next);
         } else {
             self.cancel(Tick::Devices);
@@ -1537,6 +1567,11 @@ impl App {
             return;
         }
         smooth_core::tasks::used(&mut self.recent, h);
+        let count = self.st.attention.len();
+        self.st.attention.retain(|flash| ![h, front, root].contains(&flash.hwnd));
+        if count != self.st.attention.len() {
+            self.dirty |= topic::APPS;
+        }
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
@@ -1545,9 +1580,6 @@ impl App {
                     self.notice_clock.activated(client);
                 }
             }
-            self.st.attention.remove(&h);
-            self.st.attention.remove(&front);
-            self.st.attention.remove(&root);
             if self.st.refresh_messages() {
                 self.dirty |= topic::TRAY;
             }
@@ -1584,6 +1616,60 @@ impl App {
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
             self.close(false);
         }
+    }
+
+    // The island itself is a protected companion. Only its open settings
+    // window can be switched to. Recheck the live PID in case the handle was reused.
+    pub(crate) fn own_settings_window(&self, h: isize) -> bool {
+        self.classic.settings_hwnd == Some(h) && self.classic.owns(wins::pid(util::hwnd(h)))
+    }
+
+    pub(crate) fn activate_settings(&self, h: isize) {
+        if self.own_settings_window(h) && !self.classic.activate_settings() {
+            wins::activate(h);
+        }
+    }
+
+    // Only the child we launched can write to this private pipe. Decode a
+    // restricted set of settings actions, never an arbitrary menu command.
+    fn deck_setting(&mut self, pid: u32, line: &str) {
+        if !self.classic.owns(pid) {
+            return;
+        }
+        match line {
+            _ if line.starts_with("opened ") => {
+                let Ok(h) = line[7..].parse::<isize>() else { return };
+                if h == 0 || wins::pid(util::hwnd(h)) != pid {
+                    return;
+                }
+                self.st.refresh_autostart();
+                self.st.fonts = self.gfx.shared.families();
+                self.classic.settings_hwnd = Some(h);
+                // The shell's window event can arrive before the settings window is visible.
+                self.after(Tick::Windows, 40);
+            }
+            "closed" => {
+                self.classic.settings_hwnd = None;
+                self.after(Tick::Windows, 40);
+                return;
+            }
+            _ if self.classic.settings_hwnd.is_some() => {
+                let Some((key, raw)) = line.split_once(' ') else { return };
+                let Ok(value) = raw.parse::<i32>() else { return };
+                match crate::deck_settings::action(&self.st, key, value) {
+                    Some(Act::Set(change)) => return self.set(|c| change(c)),
+                    Some(Act::SmartDock) => return self.set_immersion(value == 1),
+                    Some(Act::Autostart(on)) => self.apply_autostart(on),
+                    Some(Act::Quit) => {
+                        self.quit();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            _ => return,
+        }
+        self.classic.update_settings(&self.st);
     }
 
     pub fn message(&mut self, m: Msg) {
@@ -1625,28 +1711,14 @@ impl App {
                     s.levels(&v, Duration::from_millis(60));
                 }
             }
-            Msg::Sound(mut s) => {
-                let louder = s.stepped.take().and_then(|(exe, v)| Some((st.owner.get(&st.wins.iter().find(|w| w.exe == exe)?.hwnd)?.clone(), v)));
-                // While a slider is being dragged it knows better.
-                let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::App(_), ..));
-                if !mine && st.sound != s {
-                    let turned = st.sound.device == s.device && (st.sound.volume, st.sound.muted) != (s.volume, s.muted);
-                    smooth_platform::indicator::volume_ends(s.volume <= 0.0 || s.volume >= 1.0);
+            Msg::Sound(s) => {
+                // Track playback endpoints only. The Dock sampler owns volume and mute readback.
+                if st.sound.device != s.device && !self.immersion.fixture {
+                    self.dock_status.refresh();
+                }
+                if st.sound != s {
                     st.sound = s;
                     self.dirty |= topic::SOUND;
-                    // The first news only says how things are.
-                    let there = std::mem::replace(&mut self.output, self.st.sound.device.clone());
-                    if let Some(d) = self.st.sound.devices.iter().find(|d| !there.is_empty() && d.id != there && d.id == self.st.sound.device) {
-                        let (glyph, name) = (if d.headphones { g::HEADPHONES } else { g::SPEAKER }, d.name.clone());
-                        self.hint(glyph, &name, "");
-                    }
-                    if turned && self.bubble.1.volume(Instant::now()) {
-                        self.instead_of_bubble();
-                    }
-                }
-                if louder.is_some() {
-                    self.volume_shown();
-                    self.st.louder = louder;
                 }
             }
             // One connection is reported many times.
@@ -1734,6 +1806,7 @@ impl App {
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => self.after(Tick::Display, 400),
+            Msg::DeckSetting(pid, line) => self.deck_setting(pid, &line),
             Msg::LocalQuota(reading) => {
                 if st.cfg.general.show_quota && st.local_quota != reading {
                     st.local_quota = reading;
@@ -2040,6 +2113,7 @@ impl App {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.tray_pictures();
+        self.classic.update_settings(&self.st);
     }
     /// Without transparency in Windows there is nothing to blur, and a contrast theme wants a plain background.
     fn solid(&self) -> bool {
@@ -2096,31 +2170,60 @@ impl App {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.restyle();
-        // Both take a while to answer, and the panel that shows them should open complete.
-        let _ = self.to.light.send(power::Cmd::Refresh);
+        self.refresh_brightness();
         let _ = self.to.power.send(power::Pick::Refresh);
         Ok(())
     }
     pub fn set_immersion(&mut self, requested: bool) {
         // A trial lease, temporary conflict or graceful shutdown is never a
         // preference change. Only the installed edition remembers menu actions.
-        if self.st.installed {
+        if self.st.installed && self.st.cfg.general.smart_immersion != requested {
             self.set(|c| c.general.smart_immersion = requested);
+        } else {
+            self.request_immersion(requested);
+            self.classic.update_settings(&self.st);
         }
+    }
+
+    fn request_immersion(&mut self, requested: bool) {
+        self.immersion.reset_retries();
         self.st.smart_requested = requested;
         self.st.smart_failed = false;
         self.after(Tick::Immersion, 0);
         self.dirty |= topic::VIEW;
     }
 
+    // Resume a saved request after a previous recovery window expired. A
+    // wake, new Explorer or second launch never overrides a deliberate opt-out.
+    fn recover_immersion(&mut self, delay: u64) {
+        if !self.st.installed || !self.st.cfg.general.smart_immersion || self.st.cfg.general.fusion == smooth_core::config::FusionLayout::Top || self.st.smart_dock {
+            return;
+        }
+        if self.st.smart_failed {
+            self.immersion.reset_retries();
+            self.st.smart_requested = true;
+            self.st.smart_failed = false;
+            self.classic.update_settings(&self.st);
+            self.dirty |= topic::VIEW;
+        }
+        self.after(Tick::Immersion, delay);
+    }
+
     fn sync_immersion(&mut self) {
         use crate::immersion::Phase;
         let enabled = self.st.smart_requested && !self.st.native_visible && !self.immersion.show_after_release && self.st.cfg.general.fusion != smooth_core::config::FusionLayout::Top;
-        let phase = self.immersion.poll(enabled, self.trial_bar);
+        let phase = self.immersion.poll(enabled, self.trial_bar, self.st.installed);
         match phase {
             Phase::Changing => self.after(Tick::Immersion, 60),
+            Phase::Retrying(delay) => {
+                self.immersion.note("retrying");
+                self.after(Tick::Immersion, delay);
+            }
             Phase::Active => self.after(Tick::Immersion, 900),
             Phase::Idle => {
+                if self.st.installed && !self.st.smart_dock && !self.st.smart_failed {
+                    self.immersion.note("paused");
+                }
                 if std::mem::take(&mut self.immersion.show_after_release) {
                     if let Some(bar) = self.trial_bar {
                         bar.request(false);
@@ -2131,6 +2234,7 @@ impl App {
             Phase::Failed => {
                 self.st.smart_requested = false;
                 self.st.smart_failed = true;
+                self.classic.update_settings(&self.st);
                 self.immersion.note("unavailable");
                 if self.immersion.engaged() || self.immersion.show_after_release {
                     self.after(Tick::Immersion, 160);
@@ -2143,7 +2247,7 @@ impl App {
             self.st.smart_dock = now;
             self.revealed = None;
             self.cancel(Tick::Reveal);
-            if phase != Phase::Failed {
+            if !matches!(phase, Phase::Failed | Phase::Retrying(_)) {
                 self.immersion.note(if now { "active" } else { "paused" });
             }
             self.dirty |= topic::ALL;
@@ -2464,7 +2568,7 @@ impl App {
             st.left_out = left_out;
             self.dirty |= topic::VIEW;
         }
-        st.attention.retain(|h| owner.contains_key(h));
+        st.attention.retain(|f| owner.contains_key(&f.hwnd) && list.iter().any(|w| w.hwnd == f.hwnd && w.pid == f.pid));
         st.opened.retain(|h| owner.contains_key(h));
         // Older windows are at the back.
         let new: Vec<isize> = list.iter().rev().map(|w| w.hwnd).filter(|h| !st.opened.contains(h)).collect();
@@ -2744,6 +2848,9 @@ impl App {
     }
 
     fn power(&mut self) -> bool {
+        if self.quick_fixture() {
+            return false;
+        }
         let before = self.st.battery;
         let b = power::battery();
         if b != before {
@@ -2754,7 +2861,7 @@ impl App {
     }
     fn refresh_power(&mut self) {
         let _ = self.to.power.send(power::Pick::Refresh);
-        let _ = self.to.light.send(power::Cmd::Refresh);
+        self.refresh_brightness();
     }
     fn screen_time(&mut self) {}
 
@@ -2781,8 +2888,13 @@ impl App {
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         if matches!(what, What::Settings(_)) {
             self.st.refresh_autostart();
+            if self.st.installed && self.classic.open_settings(&self.st.cfg.general, &self.link) {
+                self.close(false);
+                self.st.classic_open = self.classic.poll();
+                return;
+            }
         }
-        if matches!(what, What::Widget(Island::Status | Island::Network)) {
+        if matches!(what, What::Widget(Island::Status | Island::Network)) && !self.quick_fixture() {
             self.dock_status.refresh();
         }
         if what == What::Widget(Island::Tray) {
@@ -2820,7 +2932,7 @@ impl App {
                 return Some(s.island(island).unwrap_or_else(|| s.anchor(&self.st)));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
-            let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
+            let target = if matches!(what, What::Quick(Quick::Sound | Quick::Bluetooth)) { &What::Widget(Island::Status) } else { &what };
             let Some(bar) = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill))) else { return Some(s.anchor(&self.st)) };
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
@@ -2875,22 +2987,41 @@ impl App {
         self.soft = true;
         self.dirty |= topic::VIEW;
     }
-    /// Say which of the tiles are being looked at. Nobody reads anything for the others.
-    fn watch(&mut self, panel: Option<&What>) {
-        let main = matches!(panel, Some(What::Quick(Quick::Main)));
-        let has = |t| main && self.st.cfg.quick.tiles.contains(&t);
-        let microphones = has(Tile::Microphones);
-        let net = net::Watch { hotspot: has(Tile::Hotspot), vpn: has(Tile::Vpn) || matches!(panel, Some(What::Quick(Quick::Vpn))) };
-        if std::mem::replace(&mut self.microphones, microphones) != microphones {
-            let _ = self.to.audio.send(audio::Cmd::WatchMicrophones(microphones));
+    pub(crate) fn quick_fixture(&self) -> bool {
+        self.immersion.fixture
+    }
+    pub(crate) fn toggle_dock_mute(&mut self) {
+        if self.quick_fixture() {
+            if let Some((_, muted)) = &mut self.st.dock_sound {
+                *muted = !*muted;
+                self.dirty |= topic::SOUND;
+            }
+        } else {
+            self.dock_status.toggle_mute();
         }
-        if std::mem::replace(&mut self.watched, net) != net {
-            let _ = self.to.net.send(net::Cmd::Watch(net));
+    }
+    pub(crate) fn refresh_brightness(&self) {
+        if self.quick_started && self.panel() == Some(&What::Widget(Island::Status)) && !matches!(self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+            let _ = self.to.light.send(power::Cmd::Refresh);
         }
+    }
+    fn prepare_quick_panel(&mut self) {
+        if self.quick_fixture() {
+            return;
+        }
+        if !self.quick_started {
+            self.to.audio = audio::start(self.link.post(Msg::Sound));
+            self.to.light = power::brightness(self.link.post(Msg::Screens));
+            self.to.net = net::start(self.link.post(Msg::Net), self.link.post(|()| Msg::Device));
+            self.quick_started = true;
+        } else {
+            let _ = self.to.audio.send(audio::Cmd::Refresh);
+            let _ = self.to.net.send(net::Cmd::Refresh);
+        }
+        self.refresh_brightness();
     }
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
-        self.watch(Some(w));
         self.st.mixer = false;
         match w {
             What::Start => {
@@ -2911,27 +3042,13 @@ impl App {
                 self.st.unfolded = None;
                 self.st.now = util::local_now();
             }
-            What::Quick(q) => {
-                let _ = self.to.power.send(power::Pick::Refresh);
-                let _ = self.to.light.send(power::Cmd::Refresh);
-                match q {
-                    Quick::Wifi | Quick::Bluetooth => {
-                        self.forget_password();
-                        self.after(Tick::Rescan, 0);
-                    }
-                    Quick::Main => {
-                        self.look_for_drives();
-                        self.st.all_dark = util::all_dark();
-                        // Until it is written down, our own change is the newer one.
-                        if !self.waiting(Tick::Night) {
-                            self.st.night = os::night::get();
-                        }
-                        let _ = self.to.net.send(net::Cmd::Refresh);
-                        // The tile names the one that is connected.
-                        let _ = self.to.net.send(net::Cmd::Devices);
-                    }
-                    _ => {}
-                }
+            What::Widget(Island::Status) => self.prepare_quick_panel(),
+            What::Quick(Quick::Bluetooth) if self.quick_started => {
+                let _ = self.to.net.send(net::Cmd::Refresh);
+                self.device_came(0);
+            }
+            What::Quick(Quick::Sound) if self.quick_started => {
+                let _ = self.to.audio.send(audio::Cmd::Refresh);
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Weather => self.st.forecast = 0,
@@ -2980,7 +3097,7 @@ impl App {
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
         }
-        self.watch(None);
+        self.look_at_devices();
         self.show_focus(None);
         self.soft = false;
         self.switch_cursor = None;
@@ -3085,7 +3202,10 @@ impl App {
     }
     /// Whether this is already open, in any of its variants.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
-        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))))
+        self.shown.panel.as_ref().is_some_and(|p| {
+            let detail = matches!((&p.what, w), (What::Quick(Quick::Sound | Quick::Bluetooth), What::Widget(Island::Status)));
+            p.monitor == monitor && (detail || p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_))))
+        })
     }
 
     // Things that happen to the user.
@@ -3494,9 +3614,13 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if self.st.installed && was.general.smart_immersion != now.general.smart_immersion {
+            self.request_immersion(now.general.smart_immersion);
+        }
         if was.general.fusion != now.general.fusion || was.general.classic_island != now.general.classic_island {
+            self.recover_immersion(0);
             self.after(Tick::Immersion, 0);
-            self.st.classic_open = self.classic.sync(&now.general);
+            self.st.classic_open = self.classic.sync(&now.general, &self.link);
             self.hide_tip();
             self.hover = None;
             self.focus = None;
@@ -3509,7 +3633,7 @@ impl App {
             self.classic.preferences(&now.general);
         }
         if switch {
-            self.st.local_quota = None;
+            self.st.local_quota = Default::default();
             self.refresh_quota();
         }
         if was.look != now.look || was.general.language != now.general.language || was.bar.round_icons != now.bar.round_icons {
@@ -3521,6 +3645,8 @@ impl App {
                 self.wallpaper();
             }
             self.after(Tick::Restyle, 25);
+        } else {
+            self.classic.update_settings(&self.st);
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || self.with_bar(&was) != self.with_bar(&now) {
             let open = self.shown.panel.clone();

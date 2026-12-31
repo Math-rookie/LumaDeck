@@ -29,7 +29,7 @@ public sealed partial class SettingsWindow
 
     private FrameworkElement SettingLabel(string title, Func<string>? help = null)
     {
-        var label = TextLine(title, 13, TextPrimary, FontWeights.SemiBold);
+        var label = TextLine(title, 13.5, TextPrimary, FontWeights.Normal);
         label.VerticalAlignment = VerticalAlignment.Center;
         if (help is null) return label;
         return new HelpHeading(label, HelpIcon(title, help, 14)) { InkCentred = true, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left };
@@ -133,11 +133,9 @@ public sealed partial class SettingsWindow
         var options = ((Panel)content).Children.OfType<RadioButton>().ToList();
         string group = options.FirstOrDefault()?.GroupName ?? "";
         var move = new TranslateTransform();
-        var highlight = new Border { CornerRadius = new CornerRadius(6), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+        var highlight = new Border { CornerRadius = new CornerRadius(9.5), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
             IsHitTestVisible = false, RenderTransform = move, Visibility = Visibility.Hidden };
-        highlight.SetResourceReference(Border.BackgroundProperty, "SettingsFillSelected");
-        // The chosen option is outlined as well: its fill alone stands too close to the control's own (SW-07).
-        highlight.BorderThickness = new Thickness(1); highlight.SetResourceReference(Border.BorderBrushProperty, "SettingsInputBorder");
+        highlight.SetResourceReference(Border.BackgroundProperty, "DockSelected");
         var host = new Grid(); host.Children.Add(highlight); host.Children.Add(content);
         void Slide(double from, double to)
         {
@@ -170,7 +168,7 @@ public sealed partial class SettingsWindow
         // The first size pass places the highlight (and may start a continued slide); later passes only follow resizes.
         host.Loaded += (_, _) => { if (highlight.Visibility != Visibility.Visible) Place(false); };
         host.SizeChanged += (_, _) => { if (move.HasAnimatedProperties) return; Place(false); };
-        return new Border { Child = host, Background = UI.Brush(onCard ? _palette.InsetTrack : Inset), CornerRadius = new CornerRadius(7), Padding = new Thickness(3), Margin = new Thickness(0, 4, 0, 4) };
+        return new Border { Child = host, Background = Ink("Track"), CornerRadius = new CornerRadius(12), Padding = new Thickness(3) };
     }
 
     // A slider and its framed number. With steps, the slider moves through those values (not evenly apart) and a typed number
@@ -232,7 +230,7 @@ public sealed partial class SettingsWindow
         };
         var head=new DockPanel();DockPanel.SetDock(controls.Number,Dock.Right);head.Children.Add(controls.Number);
         var label=TextLine(title,13,TextPrimary);label.VerticalAlignment=VerticalAlignment.Center;head.Children.Add(label);panel.Children.Add(head);
-        controls.Slider.Margin=new Thickness(0,24,0,6);panel.Children.Add(controls.Slider);
+        controls.Slider.Margin=new Thickness(0,12,0,6);panel.Children.Add(controls.Slider);
         var scale=new DockPanel();var last=TextLine(max.ToString("0"),10,TextTertiary);DockPanel.SetDock(last,Dock.Right);scale.Children.Add(last);scale.Children.Add(TextLine(min.ToString("0"),10,TextTertiary));panel.Children.Add(scale);
         return panel;
     }

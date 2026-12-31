@@ -66,7 +66,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
     use smooth_core::config::FusionLayout::*;
-    matches!(w, What::Start | What::Calendar | What::Widget(Island::Status | Island::Network))
+    matches!(w, What::Start | What::Calendar | What::Widget(Island::Status | Island::Network) | What::Quick(Quick::Bluetooth | Quick::Sound))
         || (matches!(w, What::Home) && (st.classic_open || matches!(st.cfg.general.fusion, Dock | Merged)))
         || (panel_owner(w).is_some() && st.cfg.bar.floats())
 }
@@ -110,7 +110,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         What::StartFolder(_) => p.from.center(s.0, s.1),
         What::Note | What::ChatHint(_) => p.from,
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
-        What::Widget(Island::Tray | Island::Network | Island::Status) => layout::above(st, ctx, p.from, s, 8.0),
+        What::Widget(Island::Tray | Island::Network | Island::Status) | What::Quick(Quick::Bluetooth | Quick::Sound) => layout::above(st, ctx, p.from, s, 8.0),
         // Magnified apps reach above the bar.
         What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
         w if floats(st, w) => layout::popover(st, ctx, p.from, s),

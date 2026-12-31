@@ -244,6 +244,8 @@ pub enum Act {
     Toggle(What),
     Close,
     OpenChat(&'static str),
+    OpenFlash(crate::chat_hint::Flash),
+    MoreFlashes,
     App(String),
     /// Go to that second of the song.
     Seek(f64),
@@ -378,6 +380,9 @@ pub enum Act {
     SmartDock,
     OpenNetworks,
     NetworkSettings,
+    BluetoothSettings,
+    DisplaySettings,
+    SoundSettings,
     Wallpaper(String),
     ScreenDay(i64),
     RunDialog,
@@ -656,7 +661,7 @@ pub struct State {
     /// The profiles of browsers that have had a window, by the id of their button.
     pub profiles: HashMap<String, Profile>,
     pub active: isize,
-    pub attention: HashSet<isize>,
+    pub attention: Vec<crate::chat_hint::Flash>,
     /// Apps whose icon in the notification area blinks, with that icon.
     pub blinking: HashMap<String, os::tray::Icon>,
     /// Apps that were closed, the last one first.
@@ -719,7 +724,7 @@ pub struct State {
     pub smart_failed: bool,
     pub native_visible: bool,
     pub tray_attention: bool,
-    pub local_quota: Option<(u8, u8)>,
+    pub local_quota: crate::local_quota::Readings,
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
     /// The load of the graphics card that is shown.
@@ -947,7 +952,7 @@ impl State {
             smart_failed: false,
             native_visible: false,
             tray_attention: false,
-            local_quota: None,
+            local_quota: Default::default(),
             stats: Default::default(),
             cpu: Default::default(),
             gpu: Default::default(),
@@ -1571,7 +1576,7 @@ impl State {
             [] => !t.windows.is_empty() && self.app_by(a.by).is_some_and(|p| p.id == t.id),
             _ => self.window(a).is_some_and(|w| t.windows.contains(&w.hwnd)),
         };
-        self.cfg.bar.badges && (self.chat_alert(t) || self.blinking.contains_key(&t.id) || t.windows.iter().any(|w| self.attention.contains(w)))
+        self.cfg.bar.badges && (self.chat_alert(t) || self.blinking.contains_key(&t.id) || self.attention.iter().any(|flash| t.windows.contains(&flash.hwnd)))
             || self.agents.iter().flatten().any(|a| a.phase.waits() && here(a))
     }
     /// Does any of those on the bar there, or one that only has an icon in the notification area?
@@ -1696,7 +1701,7 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "zh-cn", accent: None });
         st.cfg.for_preview();
         let task = Task { id: "Weixin.exe".into(), windows: vec![17], pinned: false };
-        st.attention.insert(17);
+        st.record_flash(crate::chat_hint::Flash { hwnd: 17, pid: 1 });
         assert!(matches!(st.badge(&task),Some(Badge::Number(n)) if n.is_empty()));
         st.attention.clear();
         assert!(st.badge(&task).is_none());

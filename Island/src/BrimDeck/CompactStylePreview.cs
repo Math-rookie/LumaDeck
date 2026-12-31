@@ -6,12 +6,13 @@ using BrimDeck.Core;
 namespace BrimDeck;
 
 // A miniature of the collapsed surface on a desktop, for the collapsed view's style cards, and the collapsed capsule with a corner
-// of the open panel behind it for the panel theme cards (Theme). The content is fixed (four quota rings, and the clock when asked), so it reads as a style or a
+// of the open panel behind it for the panel theme cards (Theme). The content is fixed (two quota rings, and the clock when asked), so it reads as a style or a
 // theme rather than as live data. The style cards always take the built-in dark theme's colors: they show the shapes and must
 // not change when another panel theme is chosen.
 internal static class CompactStylePreview
 {
     private const double Width = 240, Height = 136;
+    private static readonly (ProviderId App, double Percent)[] ExampleQuotas = [(ProviderId.Codex, 23), (ProviderId.Antigravity, 16)];
     private static readonly DrawingBrush DarkDesktop = CreateDesktop(true);
     private static readonly DrawingBrush LightDesktop = CreateDesktop(false);
     private static PanelPalette? _fixed;
@@ -59,7 +60,7 @@ internal static class CompactStylePreview
             var island = Shape();
             PanelTheme.Dress(island, palette);
             var detail = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            foreach (var (app, percent) in new[] { (ProviderId.Claude, 47d), (ProviderId.Codex, 23), (ProviderId.Antigravity, 16), (ProviderId.Cursor, 37) })
+            foreach (var (app, percent) in ExampleQuotas)
             {
                 var ring = UI.Ring(percent, palette.AppColor(app).ToString(), 4.6, .9, Hex("ringTrack")); ring.Margin = new Thickness(0, 0, 3.4, 0); detail.Children.Add(ring);
             }
@@ -96,7 +97,7 @@ internal static class CompactStylePreview
         var island = Shape();
         PanelTheme.Dress(island, palette);
         var rings = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        foreach (var (app, percent) in new[] { (ProviderId.Claude, 47d), (ProviderId.Codex, 23), (ProviderId.Antigravity, 16), (ProviderId.Cursor, 37) })
+        foreach (var (app, percent) in ExampleQuotas)
         {
             var arc = UI.Ring(percent, palette.AppColor(app).ToString(), ring, 2, Hex("ringTrack"));
             if (rings.Children.Count > 0) arc.Margin = new Thickness(gap, 0, 0, 0);

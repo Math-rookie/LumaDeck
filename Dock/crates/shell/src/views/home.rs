@@ -62,7 +62,8 @@ impl Parts {
 /// expanded, give the calendar priority until the user folds it back to a week.
 fn parts(st: &State, ctx: Ctx) -> Parts {
     let room = crate::layout::room(st, ctx).min(ctx.h - 24.0);
-    let mut p = Parts { header: true, vitals: true, quota: st.cfg.general.show_quota, timer: st.cfg.home.timer || st.timer.is_some(), events: usize::from(st.cfg.home.calendar), weeks: weeks(st) };
+    let quota = st.cfg.general.show_quota && !(st.local_quota.codex_off && st.local_quota.antigravity_off);
+    let mut p = Parts { header: true, vitals: true, quota, timer: st.cfg.home.timer || st.timer.is_some(), events: usize::from(st.cfg.home.calendar), weeks: weeks(st) };
     if p.events > 0 && !st.month && p.height() > room {
         p.events = 0;
     }
@@ -184,20 +185,22 @@ fn quota(ui: &Ui, r: Rect) {
     let c = ui.c;
     let [mint, _, sky] = bar::luma_colors(&c);
     ui.card(r);
-    let mut a = r.inset(14.0, 10.0);
-    let mut label = a.cut_left(104.0);
-    ui.text("Codex", label.cut_top(19.0), 14.0, 600, c.text);
-    ui.text("剩余额度", label, 11.5, 400, c.dim);
-    let Some((hours, week)) = ui.st.local_quota else {
-        ui.right("暂无本地数据", a, 13.0, 400, c.dim);
-        return;
+    let quotas = ui.st.local_quota;
+    let area = r.inset(14.0, 8.0);
+    let slots = area.columns(2, 20.0);
+    let draw = |mut slot: Rect, name: &str, left: Option<u8>, color: Color, detail: String| {
+        let headline = slot.cut_top(21.0);
+        ui.text(name, headline, 13.5, 600, color);
+        ui.right(&left.map_or_else(|| "—".to_owned(), |v| format!("{v}%")), headline, 14.0, 600, c.text);
+        ui.text(&detail, slot, 11.0, 400, c.dim);
     };
-    let slots = a.columns(2, 20.0);
-    for (mut slot, name, left, col) in [(slots[0], "5 小时", hours, mint), (slots[1], "7 天", week, sky)] {
-        let headline = slot.cut_top(22.0);
-        ui.text(name, headline, 12.0, 400, c.dim);
-        ui.right(&format!("{left}%"), headline, 14.0, 600, c.text);
-        bar_line(ui, slot.cut_bottom(5.0), left as f32 / 100.0, col);
+    if !quotas.codex_off {
+        let detail = quotas.codex.map_or_else(|| "暂无本地数据".into(), |(_, week)| format!("5 小时剩余 · 7 天剩余 {week}%"));
+        draw(if quotas.antigravity_off { area } else { slots[0] }, "Codex", quotas.codex.map(|v| v.0), mint, detail);
+    }
+    if !quotas.antigravity_off {
+        let detail = quotas.antigravity.map_or_else(|| "暂无本地数据".into(), |q| format!("上次剩余 {}", q.label()));
+        draw(if quotas.codex_off { area } else { slots[1] }, "Antigravity", quotas.antigravity.map(|q| q.remaining), sky, detail);
     }
 }
 
@@ -489,7 +492,8 @@ mod tests {
         let dim = size(&st, ctx);
         assert_eq!(dim.1 - size_without_quota.1, QUOTA + GAP);
         for value in [None, Some((100, 0))] {
-            st.local_quota = value;
+            st.local_quota.codex = value;
+            st.local_quota.antigravity = value.map(|_| crate::local_quota::SavedQuota { remaining: 100, window: "5 小时", gemini: true });
             let out = easel.draw(&st, ctx, dim, draw);
             assert!(out.body.is_none());
             assert!(out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Start))));

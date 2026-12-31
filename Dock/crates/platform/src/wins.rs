@@ -294,6 +294,33 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+/// Match the full window the compositor thumbnails. An iconic HWND's
+/// current rectangle belongs to its minimized icon, not its saved picture.
+pub fn preview_size(window: &Win) -> Option<(f32, f32)> {
+    let h = hwnd(window.hwnd);
+    if window.pid == 0 || pid(h) != window.pid {
+        return None;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if IsIconic(h).as_bool() {
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(h, &mut place).ok()?;
+            r = place.rcNormalPosition;
+            if place.flags.contains(WPF_RESTORETOMAXIMIZED) {
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+                    r = info.rcWork;
+                }
+            }
+        } else {
+            GetWindowRect(h, &mut r).ok()?;
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        (w > 0 && h > 0).then_some((w as f32, h as f32))
+    }
+}
+
 /// Out of sight, although it is still open.
 pub fn minimized(h: isize) -> bool {
     unsafe { IsIconic(hwnd(h)).as_bool() || cloaked(hwnd(h)) && set_aside(hwnd(h)) }
@@ -949,7 +976,7 @@ fn banner_wide(w: i32, dpi: u32) -> bool {
 
 // Test the largest of the three hints (144 x 40 DIPs, inset 10 on both edges).
 // Use monitor DPI even if a chat client itself is not DPI aware.
-fn overlaps_chat_hint(r: RECT, work: RECT, dpi: u32, shell: bool) -> bool {
+fn overlaps_chat_hint(r: RECT, work: RECT, dpi: u32, shell: bool, hint_width: f32) -> bool {
     if dpi == 0 || r.right <= r.left || r.bottom <= r.top {
         return false;
     }
@@ -962,7 +989,7 @@ fn overlaps_chat_hint(r: RECT, work: RECT, dpi: u32, shell: bool) -> bool {
     } else {
         (208.0..=460.0).contains(&width) && (54.0..=195.0).contains(&height)
     };
-    card && (-24.0..154.0).contains(&right) && (-24.0..50.0).contains(&below) && right + width > 10.0 && below + height > 10.0
+    card && (-24.0..10.0 + hint_width).contains(&right) && (-24.0..50.0).contains(&below) && right + width > 10.0 && below + height > 10.0
 }
 
 fn chat_popup_class(name: &str, ex: WINDOW_EX_STYLE) -> bool {
@@ -979,7 +1006,7 @@ fn chat_popup_class(name: &str, ex: WINDOW_EX_STYLE) -> bool {
 
 /// A native card occupying the corner gets priority over LumaDeck's temporary hint.
 /// No titles, accessibility tree, notification text or window state changes.
-pub fn chat_corner_busy(monitor: isize) -> bool {
+pub fn chat_corner_busy(monitor: isize, hint_width: f32) -> bool {
     unsafe {
         let m = HMONITOR(monitor as _);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -1013,7 +1040,7 @@ pub fn chat_corner_busy(monitor: isize) -> bool {
             }
             let Some(r) = seen(h) else { return false };
             // A hidden taskbar can still reserve its old strip in rcWork.
-            if !overlaps_chat_hint(r, info.rcWork, dpi, shell) && !overlaps_chat_hint(r, info.rcMonitor, dpi, shell) {
+            if !overlaps_chat_hint(r, info.rcWork, dpi, shell, hint_width) && !overlaps_chat_hint(r, info.rcMonitor, dpi, shell, hint_width) {
                 return false;
             }
             if shell {
@@ -1226,14 +1253,16 @@ mod tests {
     fn luma_corner_accepts_native_cards_and_centre_only_where_the_hint_is() {
         let work = RECT { left: -3840, top: 0, right: 0, bottom: 2064 };
         let toast = RECT { left: -808, top: 1780, right: -16, bottom: 2048 };
-        assert!(overlaps_chat_hint(toast, work, 192, true));
-        assert!(overlaps_chat_hint(RECT { left: -736, top: 60, ..toast }, work, 192, true));
+        assert!(overlaps_chat_hint(toast, work, 192, true, 144.0));
+        assert!(overlaps_chat_hint(RECT { left: -736, top: 60, ..toast }, work, 192, true, 144.0));
         // Just tangent to the 40-DIP capsule, app windows, and a different display.
-        assert!(!overlaps_chat_hint(RECT { bottom: 1964, ..toast }, work, 192, true));
-        assert!(overlaps_chat_hint(RECT { bottom: 1965, ..toast }, work, 192, true));
-        assert!(!overlaps_chat_hint(work, work, 192, true));
-        assert!(!overlaps_chat_hint(RECT { left: 20, right: 812, ..toast }, work, 192, true));
-        assert!(!overlaps_chat_hint(RECT { left: -1100, right: -308, ..toast }, work, 192, true));
+        assert!(!overlaps_chat_hint(RECT { bottom: 1964, ..toast }, work, 192, true, 144.0));
+        assert!(overlaps_chat_hint(RECT { bottom: 1965, ..toast }, work, 192, true, 144.0));
+        assert!(!overlaps_chat_hint(work, work, 192, true, 144.0));
+        assert!(!overlaps_chat_hint(RECT { left: 20, right: 812, ..toast }, work, 192, true, 144.0));
+        assert!(!overlaps_chat_hint(RECT { left: -1100, right: -308, ..toast }, work, 192, true, 144.0));
+        assert!(overlaps_chat_hint(RECT { left: -1100, right: -308, ..toast }, work, 192, true, 200.0));
+        assert!(!overlaps_chat_hint(RECT { left: -1336, right: -544, ..toast }, work, 192, true, 262.0));
     }
 
     #[test]
@@ -1248,9 +1277,9 @@ mod tests {
         assert!(!chat_popup_class("LumaDeck", tool));
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let popup = RECT { left: 1590, top: 960, right: 1910, bottom: 1070 };
-        assert!(overlaps_chat_hint(popup, work, 96, false));
-        assert!(!overlaps_chat_hint(RECT { top: 500, ..popup }, work, 96, false));
-        assert!(!overlaps_chat_hint(RECT { top: 1060, ..popup }, work, 96, false));
+        assert!(overlaps_chat_hint(popup, work, 96, false, 144.0));
+        assert!(!overlaps_chat_hint(RECT { top: 500, ..popup }, work, 96, false, 144.0));
+        assert!(!overlaps_chat_hint(RECT { top: 1060, ..popup }, work, 96, false, 144.0));
     }
 
     #[test]

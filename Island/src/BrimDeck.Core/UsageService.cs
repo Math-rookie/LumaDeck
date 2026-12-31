@@ -51,7 +51,9 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
             deadline.CancelAfter(Deadline);
             var required = settings.RequiredProviders
                 .Where(id=>id is ProviderId.Codex or ProviderId.Antigravity or ProviderId.OpenCode).ToList();
-            var tasks = required.Select(id => FetchAsync(id, usageStart, deadline.Token, cancellation, settings.LiveAccountQuota)).ToList();
+            // A history-only source must not trigger account discovery, even if live queries are enabled for other apps.
+            var live = settings.LiveAccountQuota ? settings.QuotaApps.Select(app => app.QuotaSource).ToHashSet() : [];
+            var tasks = required.Select(id => FetchAsync(id, usageStart, deadline.Token, cancellation, live.Contains(id))).ToList();
             var result = new List<ProviderSnapshot>();
             while (tasks.Count > 0)
             {

@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.0 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.7 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots."""
 from ctypes import *
 from ctypes.wintypes import *
@@ -602,6 +602,13 @@ def check_immersion(s):
             time.sleep(.025)
         log('Chat fixture consumed',action)
         return began
+    def flash():
+        # Only this private taskbar listener receives a synthetic HSHELL_FLASH.
+        # The target HWND is our own fixture, never a real application.
+        require_fixture()
+        hook=register('SHELLHOOK')
+        assert hook and not receipt.exists()
+        post(own()['LumaDeckHost'],hook,0x8006,handle,'LumaDeckHost')
     def hint_size(z):
         # One isolated rounded rectangle plus the exact two physical edge
         # rows. The fixture reserves 64 DIP below the usable screen baseline.
@@ -617,7 +624,7 @@ def check_immersion(s):
             return None
         if max(abs(screen-r-10*z.k),abs(dock_bottom-b-10*z.k),abs(b-y-40*z.k))>1:
             return None
-        return next((width for width in (144,40,77) if abs(r-x-width*z.k)<=1),None)
+        return next((width for width in (144,40,77,200,114) if abs(r-x-width*z.k)<=1),None)
     def hint(label,widths,limit=6,*,direct=False):
         def matches(v):
             width=hint_size(v)
@@ -636,7 +643,7 @@ def check_immersion(s):
         require_fixture()
         assert not command.exists() and not receipt.exists()
         width=hint_size(z)
-        assert app in ('wechat','qq') and width in (144,40,77)
+        assert app in ('wechat','qq','flash') and width in (144,40,77,200)
         l,t,r,b=z.bands[0]
         side='single'
         # The rightmost 40 DIP stays clickable across the 3 s collapse.
@@ -699,6 +706,20 @@ def check_immersion(s):
         single=hint('QQ restored after native notification',(40,144))
         click_chat(single,'qq')
         wait_edge('Chat empty after QQ click')
+        flash()
+        hint('taskbar flash expands with app identity',(200,),4)
+        flash()
+        hint('repeat pulse stays a single compact icon',(40,))
+        chat('wechat')
+        pair=hint('WeChat plus a flashing task',(77,),3,direct=True)
+        chat('native-on')
+        wait_edge('Grouped reminder yields to native banner')
+        chat('native-off')
+        pair=hint('WeChat and task return together',(77,))
+        click_chat(pair,'flash')
+        single=hint('Only WeChat remains after the flashing task click',(40,))
+        click_chat(single,'wechat')
+        wait_edge('No reminders after both simulated clicks')
         assert fixture('focus-stop')==handle
     away()
     with private_window() as fixture:
@@ -783,6 +804,12 @@ def check_immersion(s):
         wait_edge('Chat fullscreen pending click leaves only edge')
         assert fixture('fullscreen')==handle
         observe('fullscreen again: no Rust input and original WPF hidden',blocked,12,hidden=True,stable=.6)
+        flash()
+        observe('Taskbar flash stays silent in fullscreen',still_blocked,8,hidden=True,stable=.8)
+        assert fixture('maximized')==handle
+        task=hint('flashing task returns after fullscreen',(200,40),8)
+        click_chat(task,'flash')
+        wait_edge('Taskbar reminder clicked after fullscreen')
         assert fixture('normal')==handle
         s=observe('restore from fullscreen returns all three capsules and the same WPF window',restored)
         aligned(s,'restored from fullscreen')
@@ -797,8 +824,9 @@ try:
     log('WPF PID, frame',top)
     assert top[1][1]==0 and s.bands[-1][3]==getsys(1)-round(64*s.k)
     conf=tomllib.loads(cfg.read_text('utf8'))
-    assert conf['general']['smart_immersion'] is False
-    log('Clean install does not claim taskbar space by default')
+    assert conf['general']['smart_immersion'] is True
+    assert (cfg.parent/'immersion-status.txt').read_text('utf8').strip()=='active'
+    log('Clean install requests smart immersion, with only the isolated fixture active')
     assert conf['general']['classic_island'] and not conf['general']['show_quota']
     assert conf['bar']['distance']==conf['look']['shadows']==0
     assert conf['bar']['several']=='show' and conf['bar']['badges']
@@ -928,22 +956,66 @@ try:
     def calendar_point(z):
         _,right,yy=capsules(z)
         return right-round(44*z.k),yy
-    def speaker_point(z):
-        status,_,yy=capsules(z)
-        return status+round(96*z.k),yy
-    def network_point(z):
-        status,_,yy=capsules(z)
-        return status+round(64*z.k),yy
-    s.click(*network_point(s))
-    network=observe('WiFi opens network panel',lambda z:not z.center and any(abs((r-x)/z.k-304)<4 and abs((b-y)/z.k-108)<4 for x,y,r,b in z.bands),6)
-    # No system action or change to the connected adapter.
-    network.click(*network_point(network))
-    s=observe('close network panel with same button',lambda z:z.layout('dock') and len(islands())==1,5)
-    s.click(*speaker_point(s))
-    speaker=observe('separate volume slider',lambda z:not z.center and any(abs((r-x)/z.k-304)<4 and abs((b-y)/z.k-64)<4 for x,y,r,b in z.bands),6)
-    # Do not click mute or volume. The local playback endpoint belongs to the user.
-    speaker.click(*speaker_point(speaker))
-    s=observe('close volume from speaker',lambda z:z.layout('dock') and len(islands())==1,5)
+    # A fixture battery is required. In Split, 44 DIP for the tray + 10
+    # for the divider + 3 x 32 for the icons + a 76/88 DIP clock gives
+    # 226/238 DIP. A visible percentage adds 32 DIP. Reject a missing
+    # battery before a click could accidentally open the calendar.
+    status_anchor=capsules(s)
+    status_left,status_right,status_y=status_anchor
+    status_width=(status_right-status_left)/s.k
+    has_percent=any(abs(status_width-w)<3 for w in (258,270))
+    assert has_percent or any(abs(status_width-w)<3 for w in (226,238)),('Expected network, speaker, battery and clock',status_width)
+    log('Quick settings group, width DIP',status_width,'battery percentage visible',has_percent)
+    offsets={'network':64,'speaker':96,'battery':128,'network/speaker seam':80,'speaker/battery seam':112}
+    if has_percent:
+        offsets['battery percentage']=157
+
+    def click_quick(z,entry):
+        assert capsules(z)==status_anchor,('Status group moved',entry,status_anchor,capsules(z))
+        z.click(status_left+round(offsets[entry]*z.k),status_y)
+
+    def quick_panel(label,height):
+        def matches(z):
+            if z.center or len(z.bands)<2:
+                return False
+            x,y,r,b=z.bands[-2]  # The panel immediately above the Dock.
+            return abs((r-x)/z.k-368)<4 and abs((b-y)/z.k-height)<4
+        return observe(label,matches,6)
+
+    # Navigate only on the private desktop. The Bluetooth chevron and the
+    # output row open lists. Never press a radio switch, slider, mute button,
+    # device row or Windows settings shortcut, even with simulated devices.
+    def open_quick(z,entry):
+        click_quick(z,entry)
+        return quick_panel(entry+' opens quick settings',236)
+
+    def close_quick(z,entry,source='quick settings'):
+        click_quick(z,entry)
+        return observe(entry+' closes '+source,lambda v:v.layout('dock') and len(islands())==1,5)
+
+    def open_detail(z,page):
+        dx,dy={'Bluetooth':(334,46),'sound output':(320,200)}[page]
+        x,y,_,_=z.bands[-2]
+        z.click(x+round(dx*z.k),y+round(dy*z.k))
+        return quick_panel('open '+page+' details',336)
+
+    # Opening from each icon and closing from its neighbour must never
+    # replace the panel with a second popup. Exercise both Back buttons.
+    for first,last,page in [('network','speaker','Bluetooth'),('speaker','battery','sound output')]:
+        detail=open_detail(open_quick(s,first),page)
+        x,y,_,_=detail.bands[-2]
+        detail.click(x+round(33*detail.k),y+round(34*detail.k))
+        main=quick_panel('return from '+page+' to quick settings',236)
+        s=close_quick(main,last)
+    s=close_quick(open_quick(s,'battery'),'network')
+    s=close_quick(open_quick(s,'network/speaker seam'),'speaker/battery seam')
+    if has_percent:
+        s=close_quick(open_quick(s,'battery percentage'),'battery')
+    # From a child page a group click dismisses the entire popup, even
+    # when it comes from a different icon than the one that opened it.
+    for first,last,page in [('battery','speaker','Bluetooth'),('speaker','network','sound output')]:
+        detail=open_detail(open_quick(s,first),page)
+        s=close_quick(detail,last,page+' details')
     s.click(*calendar_point(s))
     month=observe('calendar from date',lambda z:expanded(z) and any(373*z.k<=r-x<=395*z.k and b-y>220*z.k for x,y,r,b in z.bands),6)
     month.click(*calendar_point(month))
@@ -1109,7 +1181,69 @@ try:
     choose(s,'immersion')
     s=observe('Installed smart immersion switched off again',lambda z:(cfg.parent/'immersion-status.txt').read_text('utf8').strip()=='paused' and z.layout('dock'),9)
     choose(s,'settings')
-    observe('right-click settings',lambda z:expanded(z) and z.center)
+    def settings_windows():
+        result=[]
+        for pid,hwnd,box in island_frames():
+            title=create_unicode_buffer(128)
+            gettext(hwnd,title,len(title))
+            if title.value=='LumaDeck 设置': result.append((pid,hwnd))
+        return result
+    waitfor('Dock opens the combined settings in the island process',lambda:len(settings_windows())==1)
+    first=settings_windows()
+    assert first[0][0]==next(p for p,h,_ in island_frames() if h!=first[0][1])
+    assert run('')==0
+    time.sleep(.75)
+    assert settings_windows()==first and not expanded(inspect())
+    log('Second launch activates the same WPF settings, no old Dock popup')
+    # The controls must use per-pixel alpha. A native window region here
+    # would hard-cut the outer arc even when the WPF preview looks smooth.
+    settings_hwnd=first[0][1]
+    style=api(user,'GetWindowLongW',DWORD,HWND,c_int)
+    assert isvisible(settings_hwnd) and style(settings_hwnd,-20)&0x80000
+    region=rgn(0,0,0,0)
+    assert region
+    try:
+        assert reg(settings_hwnd,region)==0 and isvisible(settings_hwnd)
+    finally:
+        freergn(region)
+    log('Settings have per-pixel alpha without a binary window clip')
+    # A single new task on this private desktop belongs to the settings HWND.
+    def apps_span(z):
+        spans,yy=capsule_regions(z)
+        left,right=spans[1]
+        return right-left,right-round(26*z.k),yy
+    previous=apps_span(s)[0]
+    dock=observe('Dock lists the settings window',
+                 lambda z:z.layout('dock') and abs(apps_span(z)[0]-previous-42*z.k)<2,5)
+    _,icon_x,icon_y=apps_span(dock)
+    l,t,r,b=rect(settings_hwnd)
+    ratio=(r-l)/(b-t)
+    minimized=api(user,'IsIconic',BOOL,HWND)
+    minimize=api(user,'ShowWindowAsync',BOOL,HWND,c_int)
+    for via_preview in (True,False):
+        assert settings_windows()==first and minimize(settings_hwnd,6)
+        waitfor('Minimize the private settings window',lambda:minimized(settings_hwnd))
+        dock=inspect()
+        assert apps_span(dock)[1:]==(icon_x,icon_y)
+        if via_preview:
+            hover(dock,icon_x,icon_y)
+            panel=observe('Preview of minimized LumaDeck settings',lambda z:len(z.bands)==2 and z.bands[0][3]-z.bands[0][1]>75*z.k,5)
+            left,top,right,bottom=panel.bands[0]
+            # A half DIP per side, with at least one physical pixel for focus.
+            rim=max(1,0.5*panel.k)
+            preview_ratio=(right-left-2*rim)/(bottom-top-2*rim)
+            assert abs(preview_ratio/ratio-1)<.01,(preview_ratio,ratio)
+            log('Settings image and source ratios',preview_ratio,ratio)
+            card_center=((left+right)//2,(top+bottom)//2)
+            hover(panel,*card_center)
+            panel.click(*card_center)
+        else:
+            dock.click(icon_x,icon_y)
+        via='preview' if via_preview else 'icon'
+        waitfor('Restore the same settings HWND from '+via,lambda:settings_windows()==first and not minimized(settings_hwnd))
+        hover(inspect(),0,0,True)
+        observe('Dismiss preview after '+via,lambda z:z.layout('dock'),5)
+        assert not style(settings_hwnd,-20)&8  # WS_EX_TOPMOST
     assert run('--quit')==0
     stopped()
     time.sleep(.9)
@@ -1140,6 +1274,7 @@ try:
     cache=ic.parent/'usage-last-seen.json'
     run('',True,codex_home=codex)
     s=observe('fresh standalone host for synthetic migration',lambda z:z.layout('dock') and len(islands())==1,9)
+    assert tomllib.loads(cfg.read_text('utf8'))['general']['smart_immersion'] is False
     capsule_regions(s,label='restarted at default')
     waitfor('migrated old preferences',lambda:json.loads(ic.read_text('utf-8-sig')).get('LumaUsageVersion')==1)
     assert not cache.exists()
@@ -1154,7 +1289,7 @@ try:
     stopped()
     time.sleep(1)
     assert not islands() and not (ic.parent/'crash.log').exists()
-    log('PASS: footer-free round launcher, search inside launcher, Home from both Dock menus and merged left readout, compact network, volume panel, right-click settings, calendar and tray open & close, native notifications preserved by config, margins, layouts, history, opt out, exit, normal and maximized windows, three aligned capsules in Split with and without WPF, Dock and Merged, attached group centered, detached apps centered, 450 ms long press and drag in both directions with apps fixed until release, 24 DIP recenter on release, left snap persisted after restart, restored snap beside apps, unchanged status and both gaps pass through, full-width 2 px edge only with drawing surface hidden, quarter and center edge hover recall, immersive toggle, fullscreen Rust input suppression and same WPF window hide and restore, simulated chat 144/40/77 DIP hints and 2 px edge, distinct WeChat and QQ clicks, native notification yield, hidden in fullscreen and on visible Dock, private focus preserved')
+    log('PASS: footer-free round launcher, search inside launcher, Home from both Dock menus and merged left readout, shared network/speaker/battery quick settings including seams, Bluetooth and sound output navigation and dismissal, right-click settings, calendar and tray open & close, native notifications preserved by config, margins, layouts, history, opt out, exit, normal and maximized windows, three aligned capsules in Split with and without WPF, Dock and Merged, attached group centered, detached apps centered, 450 ms long press and drag in both directions with apps fixed until release, 24 DIP recenter on release, left snap persisted after restart, restored snap beside apps, unchanged status and both gaps pass through, full-width 2 px edge only with drawing surface hidden, quarter and center edge hover recall, immersive toggle, fullscreen Rust input suppression and same WPF window hide and restore, isolated taskbar flashes and mixed chat 200/144/40/77 DIP hints and 2 px edge, distinct WeChat and QQ clicks, native notification yield, hidden in fullscreen and on visible Dock, private focus preserved')
 except BaseException:
     log('Failure',shown(), 'WPF',islands(),'mode',config_mode())
     last=inspect()

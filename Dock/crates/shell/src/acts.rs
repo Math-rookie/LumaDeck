@@ -10,7 +10,7 @@ use smooth_core::i18n::tr;
 use smooth_core::start::{StartPins, Tile};
 use smooth_core::store::OwnEvent;
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, util, wins};
+use smooth_platform::{apps, audio, net, util, wins};
 use std::time::Duration;
 
 /// Where an action was started.
@@ -37,6 +37,7 @@ fn local_panel(w: &What) -> bool {
     matches!(
         w,
         What::Home
+            | What::Quick(Quick::Bluetooth | Quick::Sound)
             | What::Calendar
             | What::Start
             | What::StartFolder(_)
@@ -61,6 +62,30 @@ fn local_panel(w: &What) -> bool {
                     | Menu::Reset(_)
             )
     )
+}
+
+// Actions from a stale row must never select a different endpoint or radio.
+fn quick_command(panel: &What, n: &net::Net, action: &Act) -> Option<net::Cmd> {
+    match (panel, action) {
+        (What::Widget(Island::Status), Act::Wifi(on)) if n.wifi == Some(!on) => Some(net::Cmd::WifiPower(*on)),
+        (What::Widget(Island::Status) | What::Quick(Quick::Bluetooth), Act::Bluetooth(on)) if n.bluetooth == Some(!on) => Some(net::Cmd::BluetoothPower(*on)),
+        (What::Quick(Quick::Bluetooth), Act::Device(id, connect)) if n.bluetooth == Some(true) => {
+            let d = n.devices.iter().find(|d| d.container == *id && d.audio && d.connected != *connect)?;
+            n.asked(d).is_none_or(|a| a.failed).then_some(net::Cmd::Ask(*id, *connect))
+        }
+        _ => None,
+    }
+}
+
+fn quick_destination(panel: &What, action: &Act) -> Option<&'static str> {
+    match (panel, action) {
+        (What::Widget(Island::Network | Island::Status), Act::OpenNetworks) => Some("ms-availablenetworks:"),
+        (What::Widget(Island::Network | Island::Status), Act::NetworkSettings) => Some("ms-settings:network-wifi"),
+        (What::Quick(Quick::Bluetooth) | What::Widget(Island::Status), Act::BluetoothSettings) => Some("ms-settings:bluetooth"),
+        (What::Quick(Quick::Sound) | What::Widget(Island::Status), Act::SoundSettings) => Some("ms-settings:sound"),
+        (What::Widget(Island::Status), Act::DisplaySettings) => Some("ms-settings:display"),
+        _ => None,
+    }
 }
 
 fn local_field(f: Field) -> bool {
@@ -93,6 +118,24 @@ impl App {
         self.st.wins.iter().any(|w| w.hwnd == h && !desktop_companion(&w.exe) && !desktop_companion(&w.aumid) && self.st.owner.get(&h).is_none_or(|id| self.ordinary_app(id)))
     }
 
+    pub(crate) fn apply_autostart(&mut self, on: bool) {
+        if !self.st.installed {
+            return;
+        }
+        match crate::startup::registration(Some(on)) {
+            Ok(current) => {
+                self.st.autostart = current;
+                self.st.autostart_error = None;
+            }
+            Err(message) => {
+                // Show the actual state even if Windows rejected a change.
+                self.st.refresh_autostart();
+                self.st.autostart_error = Some(message);
+            }
+        }
+        self.dirty |= topic::VIEW;
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it.
         let chosen = at.slot == Slot::Menu;
@@ -108,6 +151,26 @@ impl App {
         let done = chosen && brings_nothing(&a);
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::MoreFlashes if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|hint| hint.more > 0) => {
+                self.chat_hint.next_page();
+                self.dirty |= topic::APPS;
+            }
+            Act::OpenFlash(flash) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|hint| hint.windows.contains(&Some(flash))) => {
+                if !self.st.attention.contains(&flash) || !flash.live() {
+                    return;
+                }
+                if self.quick_fixture() {
+                    if self.chat_hint.flash_fixture(flash) {
+                        self.st.attention.retain(|&f| f != flash);
+                        self.dirty |= topic::APPS;
+                    }
+                } else if self.screen(at.monitor).is_some_and(|s| s.m.primary && !s.edge_blocked()) && self.ordinary_window(flash.hwnd) {
+                    // Only a click can raise a window. Do not launch an executable
+                    // or clear the dot until the foreground actually changes.
+                    wins::activate(flash.hwnd);
+                    self.after(Tick::Windows, 150);
+                }
+            }
             Act::OpenChat(client) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|h| h.contains(client)) => {
                 if self.chat_hint.click_fixture(client) {
                     self.dirty |= topic::TRAY;
@@ -142,6 +205,14 @@ impl App {
                 }
                 self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
             }
+            Act::Open(w @ What::Quick(Quick::Bluetooth | Quick::Sound)) if self.panel() == Some(&What::Widget(Island::Status)) => {
+                let anchor = self.shown.panel.as_ref().map(|p| p.from);
+                self.open(w, Some(at.monitor), anchor)
+            }
+            Act::Open(w @ What::Widget(Island::Status)) if matches!(self.panel(), Some(What::Quick(Quick::Bluetooth | Quick::Sound))) => {
+                let anchor = self.shown.panel.as_ref().map(|p| p.from);
+                self.open(w, Some(at.monitor), anchor)
+            }
             Act::Open(w) => {
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open(w, Some(at.monitor), from)
@@ -164,15 +235,49 @@ impl App {
                     tray::click(&icon, button, x, y, Default::default());
                 }
             }
-            Act::OpenNetworks | Act::NetworkSettings if self.panel() == Some(&What::Widget(Island::Network)) => {
-                self.close(false);
-                // Explicit user gesture, two fixed Windows destinations. Do not accept arbitrary URIs.
-                if matches!(a, Act::NetworkSettings) || !util::open("ms-availablenetworks:") {
-                    util::open("ms-settings:network-wifi");
+            Act::OpenNetworks | Act::NetworkSettings | Act::BluetoothSettings | Act::SoundSettings | Act::DisplaySettings if at.slot == Slot::Pop => {
+                if let Some(uri) = self.panel().and_then(|p| quick_destination(p, &a)) {
+                    if !self.quick_fixture() {
+                        self.close(false);
+                        if !util::open(uri) && matches!(a, Act::OpenNetworks) {
+                            util::open("ms-settings:network-wifi");
+                        }
+                    }
+                }
+            }
+            Act::Wifi(_) | Act::Bluetooth(_) | Act::Device(_, _) if at.slot == Slot::Pop => {
+                if let Some(cmd) = self.panel().and_then(|p| quick_command(p, &self.st.net, &a)) {
+                    let toggle = matches!(cmd, net::Cmd::WifiPower(_) | net::Cmd::BluetoothPower(_));
+                    if self.quick_fixture() {
+                        match cmd {
+                            net::Cmd::WifiPower(on) => self.st.net.wifi = Some(on),
+                            net::Cmd::BluetoothPower(on) => self.st.net.bluetooth = Some(on),
+                            net::Cmd::Ask(id, on) => {
+                                if let Some(d) = self.st.net.devices.iter_mut().find(|d| d.container == id) {
+                                    d.connected = on;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.dirty |= topic::NET;
+                    } else if self.to.net.send(cmd).is_ok() && toggle {
+                        // Ignore old worker snapshots until this radio request is acknowledged.
+                        self.switched = self.switched.wrapping_add(1);
+                    }
+                }
+            }
+            Act::Output(id) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Sound)) => {
+                if !id.is_empty() && id != self.st.sound.device && self.st.sound.devices.iter().any(|d| d.id == id) {
+                    if self.quick_fixture() {
+                        self.st.sound.device = id;
+                        self.dirty |= topic::SOUND;
+                    } else {
+                        let _ = self.to.audio.send(audio::Cmd::Device(id));
+                    }
                 }
             }
             Act::Mute if self.panel() == Some(&What::Widget(Island::Status)) && self.st.dock_sound.is_some() => {
-                self.dock_status.toggle_mute();
+                self.toggle_dock_mute();
             }
             Act::SmartDock if chosen => {
                 self.close(false);
@@ -253,6 +358,10 @@ impl App {
             Act::ResetIcon(id) => self.set(|c| {
                 c.bar.icons.remove(&id);
             }),
+            Act::Window(h) if self.own_settings_window(h) => {
+                self.close(false);
+                self.activate_settings(h);
+            }
             Act::Window(h) if self.ordinary_window(h) => {
                 self.close(false);
                 wins::activate(h);
@@ -309,18 +418,7 @@ impl App {
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::Autostart(on) if self.st.installed && matches!(self.panel(), Some(What::Settings(_))) => {
-                match crate::startup::registration(Some(on)) {
-                    Ok(current) => {
-                        self.st.autostart = current;
-                        self.st.autostart_error = None;
-                    }
-                    Err(message) => {
-                        // Show the actual state even if Windows rejected a change.
-                        self.st.refresh_autostart();
-                        self.st.autostart_error = Some(message);
-                    }
-                }
-                self.dirty |= topic::VIEW;
+                self.apply_autostart(on);
             }
             Act::Quit => self.quit(),
             // Omitted actions have no system fallback, even if invoked via search or a context menu.
@@ -362,6 +460,21 @@ impl App {
     }
     /// The same for some windows, front to back, and the picture they share.
     fn turn_to(&mut self, id: &str, w: &[isize]) {
+        // Switching to this instance's own settings must not launch a new
+        // companion or navigate away from the page the user was editing.
+        if w.len() == 1 && self.own_settings_window(w[0]) {
+            let h = w[0];
+            let minimize = wins::foreground() == h && !wins::minimized(h);
+            self.close(false);
+            if minimize {
+                self.poke(id, Poke::Dip);
+                wins::minimize(h);
+            } else {
+                self.poke(id, Poke::Hop(STEP));
+                self.activate_settings(h);
+            }
+            return;
+        }
         if w.is_empty() || !self.ordinary_app(id) || !w.iter().all(|h| self.ordinary_window(*h)) {
             return;
         }
@@ -500,10 +613,40 @@ mod preview {
 
     #[test]
     fn excludes_companions_by_name_and_path() {
-        for name in [r"C:\Apps\BrimDeck.exe", "Perch Lite", "PERCH-LITE.exe", "Smooth.exe", "LumaDeck.exe"] {
+        for name in [r"C:\Apps\BrimDeck.exe", "Perch Lite", "PERCH-LITE.exe", "Smooth.exe", "LumaDeck.exe", "LumaIsland.exe"] {
             assert!(desktop_companion(name));
         }
         assert!(!desktop_companion(r"C:\Windows\notepad.exe"));
+    }
+
+    #[test]
+    fn luma_quick_commands_are_specific_to_the_visible_control() {
+        let main = What::Widget(Island::Status);
+        let bt = What::Quick(Quick::Bluetooth);
+        let sound = What::Quick(Quick::Sound);
+        let mut n = net::Net::default();
+        assert!(quick_command(&main, &n, &Act::Wifi(true)).is_none());
+        n.wifi = Some(false);
+        n.bluetooth = Some(true);
+        assert!(matches!(quick_command(&main, &n, &Act::Wifi(true)), Some(net::Cmd::WifiPower(true))));
+        assert!(quick_command(&bt, &n, &Act::Wifi(true)).is_none());
+        assert!(quick_command(&main, &n, &Act::Wifi(false)).is_none());
+        assert!(matches!(quick_command(&main, &n, &Act::Bluetooth(false)), Some(net::Cmd::BluetoothPower(false))));
+        assert!(quick_command(&sound, &n, &Act::Bluetooth(false)).is_none());
+        n.devices.push(net::Bluetooth { container: 7, audio: true, ..Default::default() });
+        let connect = Act::Device(7, true);
+        assert!(matches!(quick_command(&bt, &n, &connect), Some(net::Cmd::Ask(7, true))));
+        assert!(quick_command(&main, &n, &connect).is_none());
+        assert!(quick_command(&bt, &n, &Act::Device(9, true)).is_none());
+        n.devices[0].connected = true;
+        assert!(quick_command(&bt, &n, &connect).is_none());
+        n.devices[0].audio = false;
+        assert!(quick_command(&bt, &n, &Act::Device(7, false)).is_none());
+        assert_eq!(quick_destination(&main, &Act::OpenNetworks), Some("ms-availablenetworks:"));
+        assert_eq!(quick_destination(&bt, &Act::BluetoothSettings), Some("ms-settings:bluetooth"));
+        assert_eq!(quick_destination(&sound, &Act::SoundSettings), Some("ms-settings:sound"));
+        assert_eq!(quick_destination(&main, &Act::DisplaySettings), Some("ms-settings:display"));
+        assert!(quick_destination(&main, &Act::Url("elsewhere".into())).is_none());
     }
 
     #[test]
@@ -513,6 +656,8 @@ mod preview {
         assert!(local_panel(&What::Widget(Island::Status)));
         assert!(local_panel(&What::Widget(Island::Network)));
         assert!(local_panel(&What::Settings(Page::General)));
+        assert!(local_panel(&What::Quick(Quick::Bluetooth)));
+        assert!(local_panel(&What::Quick(Quick::Sound)));
         assert!(local_field(Field::Timer));
         for w in [What::Clips, What::Shot, What::Update, What::Quick(Quick::Wifi), What::Menu(Menu::Power), What::Settings(Page::Ai)] {
             assert!(!local_panel(&w));

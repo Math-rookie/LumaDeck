@@ -612,7 +612,7 @@ fn look(l: &mut List) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     if uses_line(&cfg.general) {
-        l.note("这里调整 Dock 和设置窗口的外观。要调整顶部横线，请悬停展开面板，再点击面板上的齿轮。");
+        l.note("这里调整 Dock 和设置窗口的外观。顶部横线可在「顶部灵动岛」中调整。");
     }
     l.section("界面缩放");
     let size = st.size.unwrap_or(cfg.general.size);
@@ -709,7 +709,7 @@ fn island_controls(l: &mut List, full: bool) {
     if matches!(g.fusion, FusionLayout::Split | FusionLayout::Top) {
         l.pick("顶部样式", "", picks!(g.classic_island, general.classic_island; "悬浮横线" => true, "常显胶囊" => false));
         if uses_line(g) {
-            l.note("将鼠标悬停在屏幕顶部的短横线上即可展开面板。点击面板上的齿轮可调整顶部设置。");
+            l.note("将鼠标悬停在屏幕顶部的短横线上即可展开面板。点击齿轮可打开设置。");
             if g.fusion == FusionLayout::Split {
                 l.note("右键点击右下角状态栏或 Dock 空白处可切换布局或打开设置。");
             }
@@ -727,9 +727,9 @@ fn island_controls(l: &mut List, full: bool) {
         l.toggle(label, "", g.show_load, |c| c.general.show_load ^= true);
     }
     let hint = if uses_line(g) {
-        "读取 Codex、Antigravity、OpenCode 本地记录。在顶部面板的齿轮中选择来源和设置价格。"
+        "默认显示 Codex 和 Antigravity 额度，可在「AI 用量」中调整来源。"
     } else {
-        "这里显示 Codex 本地额度摘要。选择「上岛下栏」和「悬浮横线」可查看完整历史。"
+        "显示 Codex 和 Antigravity 的本地额度摘要。悬浮横线展开后可查看完整历史。"
     };
     l.toggle("AI 用量与历史统计", hint, g.show_quota, |c| c.general.show_quota ^= true);
 }
@@ -761,7 +761,7 @@ fn apps(l: &mut List) {
         l.pick("悬停预览", "点击缩略图可切换或还原窗口", which);
     }
     l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
-    l.toggle("消息红点", "Dock 收起时在右下角提示微信和 QQ，真正全屏时隐藏。不显示聊天内容。", cfg.bar.badges, |c| c.bar.badges ^= true);
+    l.toggle("消息红点", "Dock 收起时提示微信、QQ 和请求任务栏闪烁的应用。全屏时隐藏，不显示消息内容。", cfg.bar.badges, |c| c.bar.badges ^= true);
     for id in &cfg.bar.hidden_apps {
         let k = id.clone();
         l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));

@@ -689,6 +689,8 @@ public sealed class DeckSettings
     }
     public bool UsageAutoSync { get; set; } = true;
     public bool LiveAccountQuota { get; set; }
+    // Older LumaDeck builds enabled OpenCode history by default. That setting is not an opt-in to show or query its quota.
+    public bool ShowOpenCodeQuota { get; set; }
     public int LumaUsageVersion { get; set; }
     // The settings window's size when last closed, in DIPs, and whether it was maximized. Empty until it is closed once;
     // it opens at the default size then. The size is fitted to the screen the window opens on.
@@ -699,11 +701,11 @@ public sealed class DeckSettings
     public bool QuotaAlerts { get; set; } = true;
     // Also reads the Claude Code and Codex CLI session records inside WSL distributions. Off by default: it starts stopped distributions.
     public bool IncludeWsl { get; set; }
-    // The ordered application list; the order is the column order of the expanded panel. Claude and Codex are shown
-    // at first; the other built-in applications are listed but hidden.
+    // Keep the history sources independent of the quota columns and compact rings.
+    internal static readonly ProviderId[] LumaSources = [ProviderId.Codex, ProviderId.Antigravity, ProviderId.OpenCode];
     public List<AppEntry> Apps
     {
-        get => _apps ??= ProviderCatalog.BuiltIns.Select(id => new AppEntry { QuotaSource = id, UsageSource = id, Enabled = id is ProviderId.Claude or ProviderId.Codex }).ToList();
+        get => _apps ??= LumaSources.Select(id => new AppEntry { QuotaSource = id, UsageSource = id }).ToList();
         set => _apps = value;
     }
 
@@ -730,6 +732,8 @@ public sealed class DeckSettings
     [JsonIgnore] public bool ShownAppsFull => ConfiguredApps.Count >= AppPresets.MaximumShownApps;
     [JsonIgnore] public bool QuotaWanted => UsagePage || ShowsSummary(Style) || IslandFromIndicator is { } island && ShowsSummary(island);
     [JsonIgnore] public IReadOnlyList<AppEntry> EnabledApps => QuotaWanted ? ConfiguredApps : [];
+    public bool ShowsQuota(ProviderId id) => id is ProviderId.Codex or ProviderId.Antigravity || id == ProviderId.OpenCode && ShowOpenCodeQuota;
+    [JsonIgnore] public IReadOnlyList<AppEntry> QuotaApps => EnabledApps.Where(app => ShowsQuota(app.QuotaSource)).ToList();
     [JsonIgnore] public IReadOnlySet<ProviderId> RequiredProviders => EnabledApps.SelectMany(app => new[] { app.QuotaSource, app.UsageSource }).ToHashSet();
     [JsonIgnore] public IReadOnlyList<ProviderId> StatisticsProviders => EnabledApps.Select(app => app.UsageSource).Distinct().ToList();
     [JsonIgnore] public double MinimumWidth => Math.Clamp(Math.Max(440, AppPresets.MinimumColumnWidth * Math.Max(1, ConfiguredApps.Count) + 40), 440, 1200);
@@ -964,13 +968,11 @@ public sealed class SettingsStore(string directory)
     public bool IsFirstStart { get; private set; }
     public bool MigratedStyle { get; private set; }
 
-    private static readonly ProviderId[] Apps = [ProviderId.Codex, ProviderId.Antigravity, ProviderId.OpenCode];
     public DeckSettings Load()
     {
         IsFirstStart = !File.Exists(FilePath);
         DeckSettings settings = new() { Language = "zh-CN", QuotaRingRemaining = true, NotchMonitor = true, CapsuleMonitor = true,
-            CompactMonitor = CompactMonitorMode.Custom, CompactMonitorItems = CompactMonitorItems.Cpu | CompactMonitorItems.Memory,
-            Apps = Apps.Select(id => new AppEntry { QuotaSource = id, UsageSource = id, Enabled = true }).ToList() };
+            CompactMonitor = CompactMonitorMode.Custom, CompactMonitorItems = CompactMonitorItems.Cpu | CompactMonitorItems.Memory };
         if (!IsFirstStart)
         {
             try { settings = JsonSerializer.Deserialize<DeckSettings>(File.ReadAllText(FilePath)) ?? throw new JsonException(); }
@@ -990,7 +992,7 @@ public sealed class SettingsStore(string directory)
             settings.LineOpens = IndicatorOpens.Panel;
             settings.ClickToExpand = false;
         }
-        settings.Apps = Apps.Select(id => settings.Entry(id) is { } app && app.UsageSource == id ? app :
+        settings.Apps = DeckSettings.LumaSources.Select(id => settings.Entry(id) is { } app && app.UsageSource == id ? app :
             new AppEntry { QuotaSource = id, UsageSource = id }).ToList();
         settings.Normalize();
         return settings;

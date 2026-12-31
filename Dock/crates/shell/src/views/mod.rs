@@ -86,7 +86,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Note => tr("Notifications").into(),
         What::ChatHint(_) => "消息提醒".into(),
         What::Widget(smooth_core::config::Island::Tray) => "系统托盘".into(),
-        What::Widget(smooth_core::config::Island::Status) => "主音量".into(),
+        What::Widget(smooth_core::config::Island::Status) => "快捷设置".into(),
         What::Widget(smooth_core::config::Island::Network) => "网络连接".into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
@@ -98,7 +98,7 @@ pub fn topics(w: &What) -> u32 {
     match w {
         What::Island(I::Pill) => PILL | TIMER | CLOCK | STATS | LIMITS | POWER,
         What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD | TRAY | APPS,
-        What::Widget(I::Status) => SOUND | VIEW,
+        What::Widget(I::Status) => SOUND | NET | POWER | VIEW,
         What::Widget(I::Network) => NET | VIEW,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS | VIEW | APPS,
         What::Island(I::ShowDesktop) => 0,
@@ -254,8 +254,10 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
         What::Menu(_) | What::Widget(I::Tray | I::Status | I::Network) => 18.0,
         What::Carried(_) => 15.0,
+        // DWM clips these thumbnails at a fixed radius regardless of the panel theme.
+        What::Windows(_) => return widgets::PREVIEW_RADIUS,
         What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
+        What::Widget(_) | What::Weather | What::Calendar | What::Note => 24.0,
         _ => 28.0,
     };
     round * st.cfg.look.corners / 100.0

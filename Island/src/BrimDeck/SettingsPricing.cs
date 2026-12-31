@@ -78,13 +78,13 @@ public sealed partial class SettingsWindow
     }
 
     // Everything on the page except the table: title, description, toolbar, search and the footer.
-    private const double PriceTableReserve = 358;
+    private double PriceTableHeight => Math.Max(220, ActualHeight / _zoom - 288);
     private void ModelPrices()
     {
         // Sits directly under the page title, closer to it than the usual gap below a title.
         var description = TextLine(Loc.T("用量和历史统计中的费用按模型单价估算，手动设置的价格优先。公开价表只在你确认后从 OpenRouter 下载。",
             "Costs in usage and history are estimates. Custom prices take priority. The public price list is downloaded from OpenRouter only after you confirm."),12,TextSecondary);
-        description.TextWrapping=TextWrapping.Wrap;description.Margin=new Thickness(0,-8,0,14);_content.Children.Add(description);
+        description.TextWrapping=TextWrapping.Wrap;description.Margin=new Thickness(0,6,0,10);_content.Children.Add(description);
         var toolbar=new DockPanel {Margin=new Thickness(0,0,0,20)};
         _priceRefresh = ActionButton(Loc.T("更新价格", "Update prices"), RequestPrices);
         _priceRefresh.Style = (Style)FindResource("SettingsOutlineButton");
@@ -96,7 +96,7 @@ public sealed partial class SettingsWindow
         _priceSearch=new TextBox {Style=(Style)FindResource("SettingsField"),MaxLength=200,Margin=new Thickness(0,0,0,16)};
         AutomationProperties.SetName(_priceSearch,Loc.T("搜索模型", "Search models"));_priceSearch.ToolTip=Loc.T("按模型 ID 搜索", "Search by model ID");
         var search=new DockPanel();var searchLabel=TextLine(Loc.T("搜索模型", "Search models"),12,TextSecondary);searchLabel.Margin=new Thickness(0,8,16,0);DockPanel.SetDock(searchLabel,Dock.Left);search.Children.Add(searchLabel);search.Children.Add(_priceSearch);_content.Children.Add(search);
-        var table = _priceTable = new DataGrid {Style=(Style)FindResource("SettingsPriceTable"),Height=Math.Max(220,ActualHeight-PriceTableReserve),FontSize=12,FontFamily=SettingsFont(UiFontRole.Panel)};
+        var table = _priceTable = new DataGrid {Style=(Style)FindResource("SettingsPriceTable"),Height=PriceTableHeight,FontSize=12,FontFamily=SettingsFont(UiFontRole.Panel)};
         table.Resources[typeof(ScrollViewer)]=new Style(typeof(ScrollViewer));
         AutomationProperties.SetName(table,Loc.T("模型单价", "Model unit prices"));
         var numericHeader=new Style(typeof(DataGridColumnHeader),table.ColumnHeaderStyle);

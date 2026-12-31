@@ -238,6 +238,8 @@ pub struct Out {
     pub day: Option<(Rect, f32)>,
     /// Where the wheel turns the leaves of the calendar.
     pub leaves: Option<Rect>,
+    /// The speaker inside the shared quick settings button, in page coordinates.
+    pub speaker: Option<Rect>,
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
@@ -261,7 +263,7 @@ impl Out {
         self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
-        self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
+        self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.speaker).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
         self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
@@ -699,12 +701,22 @@ pub mod tests {
         st.stats.up = 247000.0;
         st.cpu = [0.19, 0.20, 0.34, 0.35, 0.45, 0.25, 0.20, 0.43, 0.61, 0.45, 0.28, 0.48, 0.48, 0.50, 0.19, 0.25, 0.24].into();
         let ctx = screen(940.0);
-        let (w, h) = (1432u32, 696u32);
+        let quick = std::env::var_os("LUMA_QUICK_SAMPLE").is_some();
+        let (w, h) = if quick { (1168u32, 368u32) } else { (1432u32, 696u32) };
+        if quick {
+            crate::app::setup_quick_fixture(&mut st);
+        }
         let bgra = easel
             .gfx
             .offscreen(w, h, 1.0, |p| {
                 p.fill_gradient(p.area(), 0.0, &[(0.0, rgb(0x1b525a)), (0.56, rgb(0x193350)), (1.0, rgb(0x402d61))], true);
-                for (what, x, y) in [(What::Island(Island::Pill), 260.0, 38.0), (What::Home, 260.0, 106.0), (What::Island(Island::Apps), 260.0, 612.0), (What::Settings(Page::General), 960.0, 38.0)] {
+                let panels = if quick {
+                    use crate::state::Quick;
+                    vec![(What::Widget(Island::Status), 200.0, 66.0), (What::Quick(Quick::Bluetooth), 584.0, 16.0), (What::Quick(Quick::Sound), 968.0, 16.0)]
+                } else {
+                    vec![(What::Island(Island::Pill), 260.0, 38.0), (What::Home, 260.0, 106.0), (What::Island(Island::Apps), 260.0, 612.0), (What::Settings(Page::General), 960.0, 38.0)]
+                };
+                for (what, x, y) in panels {
                     let (width, height) = views::size(&st, &easel.gfx.shared, ctx, &what);
                     let r = rect((x - width / 2.0).round(), y, width, height);
                     glass(p, &st, r, views::radius(&st, &what, (width, height)));

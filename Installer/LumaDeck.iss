@@ -1,4 +1,4 @@
-﻿#define MyVersion "0.2.0"
+﻿#define MyVersion "0.2.7"
 
 [Setup]
 AppId=LumaDeck
@@ -63,8 +63,9 @@ Source: "payload\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\LumaDeck"; Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; IconFilename: "{app}\LumaDeck.exe"; AppUserModelID: "LumaDeck.Desktop"
-Name: "{userdesktop}\LumaDeck"; Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; IconFilename: "{app}\LumaDeck.exe"; Tasks: desktopicon; AppUserModelID: "LumaDeck.Desktop"
+; In-app upgrades leave existing shortcuts as the user configured them.
+Name: "{userprograms}\LumaDeck"; Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; IconFilename: "{app}\LumaDeck.exe"; AppUserModelID: "LumaDeck.Desktop"; Check: not IsLumaUpdate
+Name: "{userdesktop}\LumaDeck"; Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; IconFilename: "{app}\LumaDeck.exe"; Tasks: desktopicon; AppUserModelID: "LumaDeck.Desktop"; Check: not IsLumaUpdate
 
 [Run]
 Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,LumaDeck}"; Flags: postinstall nowait skipifsilent
@@ -72,6 +73,77 @@ Filename: "{app}\LumaDeck.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchPro
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  InstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\LumaDeck_is1';
+
+var
+  ResumeOnFailure: Boolean;
+
+function IsLumaUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:LUMAUPDATE|}') = '1';
+end;
+
+function CanUpgrade(): Boolean;
+var
+  AppDir, Location, Previous: String;
+  Marker: AnsiString;
+  OldVersion, FileVersion, TargetVersion: Int64;
+begin
+  Result := False;
+  AppDir := ExpandConstant('{app}');
+  if not RegQueryStringValue(HKCU, InstallKey, 'InstallLocation', Location) then exit;
+  if CompareText(RemoveBackslashUnlessRoot(Location), AppDir) <> 0 then exit;
+  if not LoadStringFromFile(AppDir + '\LumaDeck.install', Marker) then exit;
+  if Trim(String(Marker)) <> 'LumaDeck per-user v1' then exit;
+  if not RegQueryStringValue(HKCU, InstallKey, 'DisplayVersion', Previous) then exit;
+  if not StrToVersion(Previous, OldVersion) then exit;
+  { StrToVersion also accepts partial versions and ignores extra fields. }
+  if VersionToStr(OldVersion) <> Previous + '.0' then exit;
+  if not GetPackedVersion(AppDir + '\LumaDeck.exe', FileVersion) then exit;
+  if not SamePackedVersion(OldVersion, FileVersion) then exit;
+  if not StrToVersion('{#MyVersion}', TargetVersion) then exit;
+  Result := ComparePackedVersion(OldVersion, TargetVersion) < 0;
+end;
+
+function BackupIfPresent(const Source, Dest: String): Boolean;
+begin
+  Result := False;
+  if DirExists(Source) then exit;
+  if not FileExists(Source) then begin
+    Result := True;
+    exit;
+  end;
+  if not CopyFile(Source, Dest, True) then exit;
+  Result := GetSHA256OfFile(Source) = GetSHA256OfFile(Dest);
+end;
+
+function BackupPreferences(): Boolean;
+var
+  Home, Backups, Snapshot: String;
+begin
+  Result := False;
+  Home := ExpandConstant('{app}\LumaDeck.data');
+  Backups := Home + '\Backups';
+  Snapshot := Backups + '\pre-{#MyVersion}-' + GetDateTimeString('yyyymmdd-hhnnss', '-', '-');
+  try
+    if not ForceDirectories(Backups) then exit;
+    if not CreateDir(Snapshot) then exit;
+    if not BackupIfPresent(Home + '\config.toml', Snapshot + '\config.toml') then exit;
+    if not BackupIfPresent(Home + '\Island\settings.json', Snapshot + '\settings.json') then exit;
+    Result := True;
+  except
+    Log('Unable to verify the LumaDeck settings backup.');
+  end;
+end;
+
+procedure ResumeLumaDeck();
+var
+  Code: Integer;
+begin
+  if FindWindowByWindowName(ExpandConstant('{app}\LumaDeck.data')) <> 0 then exit;
+  if not Exec(ExpandConstant('{app}\LumaDeck.exe'), '', ExpandConstant('{app}'),
+              SW_SHOWNORMAL, ewNoWait, Code) then Log('Could not restart LumaDeck.');
+end;
 
 function StopOwnCopy(): Boolean;
 var
@@ -97,6 +169,8 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  WasRunning: Boolean;
 begin
   Result := '';
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{localappdata}\Programs\LumaDeck')) <> 0 then begin
@@ -108,8 +182,38 @@ begin
     Result := '目标目录中已有其他版本的程序。为保留原文件，安装已停止。';
     exit;
   end;
-  if not StopOwnCopy() then
+  if IsLumaUpdate() then begin
+    if not WizardSilent or not CanUpgrade() then begin
+      Result := '仅支持从已安装的旧版 LumaDeck 更新，请检查当前版本和安装目录。';
+      exit;
+    end;
+  end;
+  WasRunning := FindWindowByWindowName(ExpandConstant('{app}\LumaDeck.data')) <> 0;
+  if not StopOwnCopy() then begin
     Result := '请从 Dock 右键菜单退出已安装的 LumaDeck 后再试。';
+    exit;
+  end;
+  if IsLumaUpdate() then begin
+    ResumeOnFailure := ResumeOnFailure or WasRunning;
+    if not BackupPreferences() then
+      Result := '个人设置备份失败，已停止更新。请检查磁盘空间及目录权限。';
+  end;
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if (Step = ssDone) and IsLumaUpdate() then begin
+    ResumeOnFailure := False;
+    ResumeLumaDeck();
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  { Resume only a copy we stopped if Setup failed and the old version remains. }
+  if ResumeOnFailure then begin
+    if CanUpgrade() then ResumeLumaDeck();
+  end;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

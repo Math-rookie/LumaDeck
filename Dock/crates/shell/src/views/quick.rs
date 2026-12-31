@@ -2,7 +2,7 @@
 use super::bar::{battery_color, battery_glyph, device_color, device_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::{Theme, Tile};
+use smooth_core::config::{Island, Theme, Tile};
 use smooth_core::i18n::{pair, tr};
 use smooth_core::{rect, Rect};
 use smooth_platform::drives::Drive;
@@ -211,26 +211,106 @@ pub(super) fn dock_network(ui: &mut Ui) {
     ui.button(buttons, Some(g::SETTINGS), "Wi-Fi 设置", Kind::Normal, Act::NetworkSettings);
 }
 
-pub(super) const VOLUME_SIZE: (f32, f32) = (304.0, 64.0);
+pub(super) const VOLUME_SIZE: (f32, f32) = (368.0, 236.0);
+const DETAIL_HEIGHT: f32 = 336.0;
 
-/// A single row. Keep the percentage in its own column so it never shifts the slider.
 pub(super) fn dock_volume(ui: &mut Ui) {
+    let st = ui.st;
+    let mut panel = ui.p.area().inset(PAD, PAD);
+    let mut tiles = panel.cut_top(60.0);
+    let wifi = tiles.cut_left((tiles.w - 8.0) * 0.5);
+    tiles.cut_left(8.0);
+
+    // Power is a radio property. An Ethernet or VPN connection must not turn this tile on.
+    let n = &st.net;
+    let wireless = st.dock_online.filter(|link| link.is_wifi() && link.connected());
+    let name = if n.wireless && !n.name.is_empty() {
+        &n.name
+    } else if wireless.is_some() {
+        "已连接"
+    } else {
+        "已开启"
+    };
+    let bars = wireless.and_then(|link| link.wifi()).unwrap_or(if n.wireless { n.bars } else { 4 });
+    let glyph = g::WIFI[if n.wifi == Some(true) { bars.min(4) as usize } else { 0 }];
+    dock_radio(ui, wifi, ("Wi-Fi", glyph), n.wifi.map(|on| (on, Act::Wifi(!on))), name, ("可用网络", Act::OpenNetworks));
+    let device = n.devices.iter().find(|d| d.connected && !d.name.is_empty()).map_or("已开启", |d| d.name.as_str());
+    dock_radio(ui, tiles, ("蓝牙", g::BLUETOOTH), n.bluetooth.map(|on| (on, Act::Bluetooth(!on))), device, ("蓝牙设备", Act::Open(What::Quick(Quick::Bluetooth))));
+
+    panel.cut_top(12.0);
+    dock_brightness(ui, panel.cut_top(40.0));
+    panel.cut_top(4.0);
+    dock_sound(ui, panel.cut_top(40.0));
+    panel.cut_top(8.0);
+
+    let device = st.sound.devices.iter().find(|d| d.id == st.sound.device);
+    let label = device.map(|d| d.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("未检测到输出设备");
+    let glyph = if device.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER };
+    ui.plate(panel, 12.0, ui.c.card);
+    let output = ui.spot(panel, "声音输出", 12.0, Act::Open(What::Quick(Quick::Sound)));
+    output.detail = label.into();
+    output.tip = Some(format!("声音输出 · {label}"));
+    ui.p.icon(glyph, panel.cut_left(40.0), 16.0, ui.c.text);
+    ui.p.icon(g::RIGHT, panel.cut_right(36.0), 11.0, ui.c.dim);
+    ui.text("声音输出", panel.cut_left(64.0), 13.0, 600, ui.c.text);
+    ui.right(label, panel, 12.0, 400, ui.c.dim);
+}
+
+/// Separate hit regions keep a request for details from switching off the radio.
+fn dock_radio(ui: &mut Ui, r: Rect, (title, glyph): (&str, char), power: Option<(bool, Act)>, active: &str, (details, open): (&str, Act)) {
     let c = ui.c;
-    let mut controls = ui.p.area().inset(12.0, 12.0);
+    let status = match power {
+        Some((true, _)) => active,
+        Some((false, _)) => "已关闭",
+        None => "不可用",
+    };
+    let on = matches!(power, Some((true, _)));
+    let ink = if power.is_some() { c.text } else { c.faint };
+    if on {
+        ui.chosen(r, 14.0, 0.25);
+    } else {
+        ui.plate(r, 14.0, c.card);
+    }
+    let mut left = r;
+    let arrow = left.cut_right(36.0);
+    if let Some((enabled, act)) = power {
+        let switch = ui.spot(left, title, 12.0, act);
+        switch.role = Role::Toggle(enabled);
+        switch.detail = status.into();
+        switch.tip = Some(format!("{}{} · {status}", if enabled { "关闭" } else { "开启" }, title));
+    }
+    ui.p.icon(glyph, left.cut_left(42.0), 18.0, if on { c.accent } else { ink });
+    left.cut_right(6.0);
+    ui.text(title, rect(left.x, left.cy() - 19.0, left.w, 20.0), 13.5, 600, ink);
+    ui.text(status, rect(left.x, left.cy() + 1.0, left.w, 18.0), 11.5, 400, c.dim);
+    ui.p.fill(rect(arrow.x, arrow.y + 14.0, 1.0, arrow.h - 28.0), 0.5, c.line);
+    ui.p.icon(g::RIGHT, arrow, 11.0, c.text);
+    ui.spot(arrow, details, 12.0, open).tip = Some(details.into());
+}
+
+fn dock_brightness(ui: &mut Ui, mut row: Rect) {
+    let screens = &ui.st.screens;
+    let screen = screens.iter().find(|s| s.monitor == ui.ctx.monitor).or_else(|| match screens.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    });
+    let Some(screen) = screen else {
+        ui.button(row, Some(g::SUN), "显示设置", Kind::Normal, Act::DisplaySettings);
+        return;
+    };
+    ui.p.icon(g::SUN, row.cut_left(40.0), 18.0, ui.c.text);
+    dock_slider(ui, row, "亮度", Slide::Brightness(screen.monitor), screen.level, false);
+}
+
+fn dock_sound(ui: &mut Ui, mut controls: Rect) {
+    let c = ui.c;
     let mute = controls.cut_left(40.0);
-    controls.cut_left(12.0);
     let Some((level, muted)) = ui.st.dock_sound else {
         ui.p.icon(g::MUTE, mute, 18.0, c.faint);
         ui.text("音量不可用", controls, 13.0, 400, c.dim);
         return;
     };
-    let label = controls.cut_right(49.0);
-    controls.cut_right(6.0);
-    let track = controls.center(controls.w, 28.0);
-    let level = level.min(100);
-    let value = f32::from(level) / 100.0;
-    let text = format!("{level}%");
-    ui.center(&text, label, 14.0, 600, if muted { c.dim } else { c.text });
+    let value = f32::from(level.min(100)) / 100.0;
     if muted {
         ui.chosen(mute, 12.0, 0.15);
     }
@@ -239,7 +319,20 @@ pub(super) fn dock_volume(ui: &mut Ui) {
     let target = ui.spot(mute, action, 12.0, Act::Mute);
     target.role = Role::Toggle(muted);
     target.tip = Some(action.into());
-    ui.slider(track, value, None, "主音量", Slide::Volume).detail = text;
+    dock_slider(ui, controls, "主音量", Slide::Volume, value, muted);
+}
+
+/// Both percentages have the same reserved width, independent of digit count.
+fn dock_slider(ui: &mut Ui, mut controls: Rect, title: &str, slide: Slide, value: f32, muted: bool) {
+    let c = ui.c;
+    controls.cut_left(12.0);
+    let label = controls.cut_right(49.0);
+    controls.cut_right(6.0);
+    let track = controls.center(controls.w, 28.0);
+    let value = value.clamp(0.0, 1.0);
+    let text = format!("{}%", (value * 100.0).round() as u8);
+    ui.center(&text, label, 14.0, 600, if muted { c.dim } else { c.text });
+    ui.slider(track, value, None, title, slide).detail = text;
     // Match the travel used by input::slide for a thick slider, including its two rounded ends.
     let x = track.x + track.h * 0.5 + (track.w - track.h) * value;
     ui.p.circle(x, track.cy(), 4.5, c.on_accent);
@@ -250,7 +343,6 @@ mod tray_tests {
     use super::*;
     use crate::ui::tests::{screen, state, Easel};
     use crate::views;
-    use smooth_core::config::Island;
 
     #[test]
     fn luma_installing_an_app_does_not_add_tray_actions() {
@@ -340,25 +432,26 @@ mod tray_tests {
     }
 
     #[test]
-    fn luma_volume_panel_is_a_single_row() {
+    fn luma_quick_settings_keeps_the_volume_row_independent() {
         let easel = Easel::new();
         let mut st = state();
         let ctx = screen(720.0);
         let panel = What::Widget(Island::Status);
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let size = views::size(&st, &sh, ctx, &panel);
-        assert_eq!(size, (304.0, 64.0));
-        assert_eq!(views::title(&st, &panel), "主音量");
-        assert_ne!(views::topics(&panel) & views::topic::SOUND, 0);
+        assert_eq!(size, (368.0, 236.0));
+        assert_eq!(views::title(&st, &panel), "快捷设置");
+        for topic in [views::topic::SOUND, views::topic::NET, views::topic::POWER] {
+            assert_ne!(views::topics(&panel) & topic, 0);
+        }
         for (level, muted) in [(0, false), (37, false), (64, true), (100, true), (255, false)] {
             st.dock_sound = Some((level, muted));
             let out = easel.draw(&st, ctx, size, |ui| views::draw(ui, &panel));
             assert!(out.body.is_none());
-            let [toggle, slider] = out.spots.as_slice() else { panic!("unexpected volume controls") };
-            assert!(matches!(toggle.act, Act::Mute));
+            let toggle = out.spots.iter().find(|s| matches!(s.act, Act::Mute)).unwrap();
+            let slider = out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap();
             assert_eq!(toggle.role, Role::Toggle(muted));
             assert_eq!(toggle.label, if muted { "取消静音" } else { "静音" });
-            assert!(matches!(slider.act, Act::Slide(Slide::Volume)));
             assert_eq!(slider.role, Role::Slider);
             assert_eq!(slider.value, f32::from(level.min(100)) / 100.0);
             assert_eq!(slider.detail, format!("{}%", level.min(100)));
@@ -368,7 +461,82 @@ mod tray_tests {
         }
         st.dock_sound = None;
         let out = easel.draw(&st, ctx, size, |ui| views::draw(ui, &panel));
-        assert!(out.spots.is_empty());
+        let [wifi, bluetooth, display, sound] = out.spots.as_slice() else { panic!("unavailable controls must not toggle anything") };
+        assert!(matches!(wifi.act, Act::OpenNetworks));
+        assert!(matches!(bluetooth.act, Act::Open(What::Quick(Quick::Bluetooth))));
+        assert!(matches!(display.act, Act::DisplaySettings));
+        assert!(matches!(sound.act, Act::Open(What::Quick(Quick::Sound))));
+    }
+
+    #[test]
+    fn luma_quick_settings_separates_navigation_from_hardware_controls() {
+        use smooth_platform::power::Screen;
+        let easel = Easel::new();
+        let mut st = state();
+        let ctx = screen(720.0);
+        let panel = What::Widget(Island::Status);
+        st.net.wifi = Some(false);
+        st.dock_online = Some(smooth_platform::dock_status::Network::wired_online());
+        st.net.bluetooth = Some(true);
+        st.net.devices.push(Bluetooth { name: "耳机".into(), connected: true, ..Default::default() });
+        st.sound.device = "output".into();
+        st.sound.devices.push(smooth_platform::audio::Device { id: "output".into(), name: "扬声器".into(), headphones: false });
+        st.screens = vec![Screen { monitor: 2, level: 0.1 }, Screen { monitor: ctx.monitor, level: 0.6 }];
+        let render = |st: &State| easel.draw(st, ctx, VOLUME_SIZE, |ui| views::draw(ui, &panel));
+        let out = render(&st);
+        let [wifi, networks, bluetooth, devices, brightness, sound] = out.spots.as_slice() else { panic!("unexpected quick settings controls") };
+        assert!(matches!(wifi.act, Act::Wifi(true)));
+        assert_eq!(wifi.role, Role::Toggle(false));
+        assert_eq!(wifi.detail, "已关闭");
+        assert!(matches!(bluetooth.act, Act::Bluetooth(false)));
+        assert_eq!(bluetooth.role, Role::Toggle(true));
+        assert_eq!(bluetooth.detail, "耳机");
+        assert!(wifi.r.right() <= networks.r.x && bluetooth.r.right() <= devices.r.x);
+        assert!(matches!(networks.act, Act::OpenNetworks) && networks.r.contains(162.0, 46.0));
+        assert!(matches!(devices.act, Act::Open(What::Quick(Quick::Bluetooth))) && devices.r.contains(334.0, 46.0));
+        assert!(matches!(sound.act, Act::Open(What::Quick(Quick::Sound))) && sound.r.contains(320.0, 200.0));
+        assert_eq!(sound.detail, "扬声器");
+        assert!(matches!(brightness.act, Act::Slide(Slide::Brightness(id)) if id == ctx.monitor));
+        assert_eq!(brightness.detail, "60%");
+        st.screens.pop();
+        assert!(render(&st).spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Brightness(2)))));
+        st.screens.push(Screen { monitor: 3, level: 0.5 });
+        assert!(render(&st).spots.iter().any(|s| matches!(s.act, Act::DisplaySettings)));
+    }
+
+    #[test]
+    fn luma_device_pages_keep_back_and_settings_available_with_or_without_devices() {
+        let easel = Easel::new();
+        let mut st = state();
+        let ctx = screen(720.0);
+        for q in [Quick::Bluetooth, Quick::Sound] {
+            let panel = What::Quick(q);
+            let render = |st: &State| {
+                let size = size(st, ctx, q);
+                assert_eq!(size, (368.0, 336.0));
+                let frame = easel.draw(st, ctx, size, |ui| views::draw(ui, &panel));
+                assert!(frame.spots.iter().any(|s| matches!(s.act, Act::Open(What::Widget(Island::Status))) && s.r.contains(33.0, 34.0)));
+                assert!(frame.spots.iter().any(|s| matches!((q, &s.act), (Quick::Bluetooth, Act::BluetoothSettings) | (Quick::Sound, Act::SoundSettings))));
+                frame
+            };
+            assert!(render(&st).body.is_none());
+            if q == Quick::Bluetooth {
+                st.net.bluetooth = Some(true);
+                st.net.devices.push(Bluetooth { container: 7, name: "耳机".into(), audio: true, ..Default::default() });
+            } else {
+                st.sound.device = "spk".into();
+                st.sound.devices.push(smooth_platform::audio::Device { id: "spk".into(), name: "扬声器".into(), headphones: false });
+            }
+            let (v, h) = render(&st).body.unwrap();
+            let rows = easel.draw(&st, ctx, (v.w, h), |ui| views::body(ui, &panel));
+            let [s] = rows.spots.as_slice() else { panic!("unexpected device controls") };
+            if q == Quick::Bluetooth {
+                assert!(matches!(s.act, Act::Device(7, true)));
+            } else {
+                assert!(matches!(&s.act, Act::Output(id) if id == "spk"));
+                assert_eq!(s.role, Role::Radio(true));
+            }
+        }
     }
 
     #[test]
@@ -543,10 +711,10 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
             PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + drives_height(st) + foot_height(st)
         }
-        Quick::Wifi | Quick::Bluetooth => 440.0,
+        Quick::Wifi => 440.0,
+        Quick::Bluetooth | Quick::Sound => return (VOLUME_SIZE.0, DETAIL_HEIGHT.min(ctx.h - 24.0)),
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
         Quick::Power => {
             let above = if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 };
             PAD * 2.0 + 48.0 + above + 28.0 + (st.plans.len() as f32 * 42.0).min(260.0) + 44.0
@@ -583,12 +751,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
                 ui.out.body = Some((a, n as f32 * 48.0));
             }
         }
-        Quick::Sound => {
-            let mut a = a;
-            head(ui, &mut a, tr("Sound"), None);
-            let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
-        }
+        Quick::Sound => sound_outputs(ui, a),
         Quick::Power => power(ui, a),
     }
 }
@@ -922,7 +1085,7 @@ fn device(st: &State, d: &Bluetooth) -> Option<Act> {
     match st.net.asked(d) {
         Some(a) if !a.failed => None,
         _ if d.audio => Some(Act::Device(d.container, !d.connected)),
-        _ => Some(Act::Url(DEVICES.into())),
+        _ => Some(Act::BluetoothSettings),
     }
 }
 
@@ -955,19 +1118,40 @@ fn dial(st: &State) -> Act {
     }
 }
 
-fn bluetooth(ui: &mut Ui, mut a: Rect) {
-    let st = ui.st;
-    let on = st.net.bluetooth.unwrap_or(false);
-    head(ui, &mut a, "Bluetooth", st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
-    let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url(DEVICES.into()));
+/// The back and Windows settings buttons stay put while the device list scrolls.
+fn device_page(ui: &mut Ui, a: &mut Rect, title: &str, settings: &str, act: Act) -> Rect {
+    let mut row = a.cut_top(36.0);
+    let back = row.cut_left(34.0).center(32.0, 32.0);
+    ui.icon_button(back, g::BACK, "返回快捷设置", Act::Open(What::Widget(Island::Status)));
+    row.cut_left(8.0);
+    ui.text(title, row, 15.0, 600, ui.c.text);
+    a.cut_top(12.0);
+    ui.button(a.cut_bottom(36.0), Some(g::SETTINGS), settings, Kind::Normal, act);
     a.cut_bottom(10.0);
-    if !on {
-        ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
-    } else if st.net.devices.is_empty() {
-        ui.empty(a, g::BLUETOOTH, tr("No paired devices"), "");
+    row.cut_right(46.0)
+}
+
+fn bluetooth(ui: &mut Ui, mut a: Rect) {
+    let n = &ui.st.net;
+    let toggle = device_page(ui, &mut a, "蓝牙", "蓝牙和设备设置", Act::BluetoothSettings);
+    if let Some(on) = n.bluetooth {
+        ui.toggle(toggle, 0.0, 12.0, on, "蓝牙", Act::Bluetooth(!on));
+    }
+    match n.bluetooth {
+        None => ui.empty(a, g::BLUETOOTH, "蓝牙不可用", "请在系统设置中检查蓝牙适配器"),
+        Some(false) => ui.empty(a, g::BLUETOOTH, "蓝牙已关闭", "开启后可查看已配对的设备"),
+        Some(true) if n.devices.is_empty() => ui.empty(a, g::BLUETOOTH, "暂无已配对的设备", "可在系统设置中添加设备"),
+        Some(true) => ui.out.body = Some((a, n.devices.len() as f32 * 48.0)),
+    }
+}
+
+fn sound_outputs(ui: &mut Ui, mut a: Rect) {
+    device_page(ui, &mut a, "声音输出", "声音设置", Act::SoundSettings);
+    let devices = &ui.st.sound.devices;
+    if devices.is_empty() {
+        ui.empty(a, g::SPEAKER, "未检测到输出设备", "请连接扬声器或耳机");
     } else {
-        ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
+        ui.out.body = Some((a, devices.len() as f32 * 44.0));
     }
 }
 
@@ -1103,9 +1287,9 @@ pub fn body(ui: &mut Ui, q: Quick) {
             for d in &st.net.devices {
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
                 let (sub, col) = match st.net.asked(d) {
-                    Some(a) if !a.failed => (under_way(a.connect), c.dim),
-                    Some(a) => (if a.connect { tr("Could not connect") } else { tr("That did not work") }, c.warn),
-                    None => (if d.connected { tr("Connected") } else { tr("Paired") }, c.dim),
+                    Some(a) if !a.failed => (if a.connect { "正在连接…" } else { "正在断开…" }, c.dim),
+                    Some(a) => (if a.connect { "连接失败" } else { "断开失败" }, c.warn),
+                    None => (if d.connected { "已连接" } else { "已配对" }, c.dim),
                 };
                 line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (sub, col), d.connected, d.battery, device(st, d));
             }
@@ -1121,16 +1305,10 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Sound => {
-            // Windows also has spatial sound, and an output of its own for each app.
-            part(ui, a.cut_top(28.0), tr("Play through"), "ms-settings:sound");
             for d in &st.sound.devices {
                 let r = a.cut_top(44.0).inset(0.0, 2.0);
                 choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
             }
-            a.cut_top(12.0);
-            part(ui, a.cut_top(28.0), tr("Apps"), "ms-settings:apps-volume");
-            a.cut_top(4.0);
-            sessions(ui, a);
         }
         Quick::Power => {
             for p in &st.plans {
@@ -1140,15 +1318,6 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Main if st.mixer => sessions(ui, a),
         Quick::Main => small_tiles(ui, a),
     }
-}
-
-/// A heading with the way to the page of Windows that can do more.
-fn part(ui: &mut Ui, r: Rect, title: &str, page: &str) {
-    let mut r = r.inset(4.0, 0.0);
-    let more = tr("Windows settings");
-    let b = ui.icon_button(r.cut_right(28.0).center(28.0, 28.0), g::SETTINGS, &pair(title, more), Act::Url(page.into()));
-    b.tip = Some(more.into());
-    ui.text(title, r, 12.5, 600, ui.c.dim);
 }
 
 fn under_way(connect: bool) -> &'static str {
@@ -1167,7 +1336,12 @@ fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): 
     q.cut_left(12.0);
     match &act {
         Some(Act::Device(_, connect) | Act::Vpn(_, connect)) => {
-            let label = if *connect { tr("Connect") } else { tr("Disconnect") };
+            let label = match (t, *connect) {
+                (Tile::Bluetooth, true) => "连接",
+                (Tile::Bluetooth, false) => "断开连接",
+                (_, true) => tr("Connect"),
+                (_, false) => tr("Disconnect"),
+            };
             let b = q.cut_right(ui.p.measure(label, 12.0, 600) + 22.0);
             let b = b.center(b.w, 28.0);
             ui.plate(b, 10.0, c.track);
@@ -1186,7 +1360,7 @@ fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): 
     if let Some(act) = act {
         let s = ui.spot(r, name, 12.0, act);
         s.detail = sub.into();
-        s.alt = page(t);
+        s.alt = if t == Tile::Bluetooth { Act::BluetoothSettings } else { page(t) };
     }
 }
 
@@ -1237,7 +1411,7 @@ mod tests {
         let (phones, mouse) = (Bluetooth { container: 1, audio: true, ..Default::default() }, Bluetooth { container: 2, ..Default::default() });
         assert!(matches!(device(&st, &phones), Some(Act::Device(1, true))));
         assert!(matches!(device(&st, &Bluetooth { connected: true, ..phones.clone() }), Some(Act::Device(_, false))));
-        assert!(matches!(device(&st, &mouse), Some(Act::Url(u)) if u == DEVICES));
+        assert!(matches!(device(&st, &mouse), Some(Act::BluetoothSettings)));
         let asked = |failed| vec![smooth_platform::net::Asked { device: 1, connect: true, failed }];
         st.net.asked = asked(false);
         assert!(device(&st, &phones).is_none() && device(&st, &mouse).is_some());
