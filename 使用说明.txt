@@ -1,4 +1,4 @@
-LumaDeck 0.2.7 · Windows x64 安装版
+LumaDeck 0.2.9 · Windows x64 安装版
 
 安装与卸载
 双击 LumaDeck-Setup.exe，安装到当前用户的 %LOCALAPPDATA%\Programs\LumaDeck。默认创建桌面和开始菜单快捷方式。个人设置保存在安装目录的 LumaDeck.data 中，与便携版和 BrimDeck 分开。
@@ -88,4 +88,4 @@ LumaDeck 不读取聊天记录或通知正文，保留 Windows 原生通知横�
 右键点击日期或状态栏图标，选择「退出 LumaDeck」。也可以运行 LumaDeck.exe --quit。正常退出或主程序意外终止后，LumaGuard.exe 会尝试恢复本次隐藏的任务栏和工作区。请勿同时强制结束守护进程。若显示设置、资源管理器或工作区已变化，守护进程会避免覆盖新的状态。
 
 来源与许可
-Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.7-source.zip。
+Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.9-source.zip。

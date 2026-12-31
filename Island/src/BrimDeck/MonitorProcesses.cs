@@ -229,12 +229,13 @@ internal sealed class ProcessListView : RasterTextElement
         {
             _rows = []; _showGrantButton = false; _grantRect = Rect.Empty;
             _message = Loc.T("正在读取进程…", "Reading processes…");
-            _motion.Clear(); InvalidateVisual(); DrawnPeer.Refresh(this); return;
+            _motion.Clear(); _rowDrawings.Clear();
+            InvalidateVisual(); DrawnPeer.Refresh(this); return;
         }
         var shown = list.Shown(_sort);
         if (shown == ProcessSort.Network && list.NetworkState != ProcessNetworkState.Active)
         {
-            _rows = []; _motion.Clear();
+            _rows = []; _motion.Clear(); _rowDrawings.Clear();
             UpdateNetworkMessage();
             InvalidateVisual(); DrawnPeer.Refresh(this); return;
         }

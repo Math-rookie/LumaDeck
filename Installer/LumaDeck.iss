@@ -1,4 +1,4 @@
-﻿#define MyVersion "0.2.7"
+﻿#define MyVersion "0.2.9"
 
 [Setup]
 AppId=LumaDeck

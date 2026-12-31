@@ -61,8 +61,11 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
                 tasks.Remove(ready);
                 var row = await ready;
                 // The panel and its drill-down both price the same API token counts.
-                row.Entries = row.Entries.Select(e => e.ReportedCostUsd is null && !e.FittedCost
-                    ? e : e with { ReportedCostUsd=null, FittedCost=false }).ToList();
+                // LogReader publishes immutable snapshots. Only fork a list when
+                // pricing fields actually need normalizing, never mutate the reader's copy.
+                if (row.Entries.Exists(static e => e.ReportedCostUsd is not null || e.FittedCost))
+                    row.Entries = row.Entries.ConvertAll(static e => e.ReportedCostUsd is null && !e.FittedCost
+                        ? e : e with { ReportedCostUsd=null, FittedCost=false });
                 result.Add(row);
                 if (tasks.Count>0) progress?.Invoke(result.ToArray());
             }

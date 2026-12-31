@@ -92,7 +92,6 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
             try { target.BringIntoView(new Rect(-6, -6, target.ActualWidth + 12, target.ActualHeight + 12)); }
             finally { widening = false; }
         }));
-        _app.Prices.Changed += PricesChanged;
         if (_app.Updates is { } updates)
         {
             updates.Changed += RefreshUpdates;
@@ -110,7 +109,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         Closed += (_, _) =>
         {
             SystemEvents.UserPreferenceChanged -= SystemThemeChanged;
-            _app.Prices.Changed -= PricesChanged;
+            if (_watchingPrices) _app.Prices.Changed -= PricesChanged;
             _refreshUpdates = null;
         };
         RebuildTheme();

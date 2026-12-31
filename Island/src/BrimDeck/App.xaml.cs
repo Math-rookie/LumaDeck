@@ -37,7 +37,8 @@ public partial class App : Application
     // is emptied once the first round has ended.
     internal UsageLastSeen LastSeen { get; private set; } = null!;
     internal IReadOnlyList<ProviderSnapshot> RestoredUsage { get; set; } = [];
-    public Pricing Prices { get; private set; } = null!;
+    private Pricing? _prices;
+    public Pricing Prices => _prices ??= new Pricing(DataHome.Root);
     public MainWindow Deck { get; private set; } = null!;
     private readonly Dictionary<string, MainWindow> _otherDecks = [];
     public IEnumerable<MainWindow> Decks => _otherDecks.Values.Prepend(Deck);
@@ -124,7 +125,9 @@ public partial class App : Application
         UseLanguage(); UseFont(); UseTimeZone();
         PanelTheme.Use(Settings);
         if (migrateUsage || reposition || Store.IsFirstStart || Store.MigratedStyle || Settings.AppVersion != ApplicationVersion.Current) FlushSettings();
-        Prices = new Pricing(folder);
+        // Keep the first dashboard ready for existing users. A monitor-only session
+        // does not need the price catalog, its model indices or an HTTP client.
+        if (UsageEnabled) _ = Prices;
         Usage = new UsageService(new DesktopSources());
         LastSeen = new UsageLastSeen(Path.Combine(folder, UsageLastSeen.FileName));
         RowFrames.Use(MemoryPlan);
@@ -155,6 +158,8 @@ public partial class App : Application
             if (Updates != null) _ = Updates.StartAsync();
         }
         _ = ReadActions();
+        // Many sessions never expand a panel. They still have startup-only objects.
+        ScheduleIdleRelease();
     }
     private System.Diagnostics.Process? _parent;
     private int _gap;
@@ -328,6 +333,7 @@ public partial class App : Application
                 SendSetting("closed");
                 _settingsWindow = null;
                 DirectTextRenderer.ReleaseImages();
+                ScheduleIdleRelease();
             };
             _settingsWindow.Show();
             if (Store.LoadWarning is { } warning) _settingsWindow.SaveStatus(warning, true);
@@ -582,6 +588,7 @@ public partial class App : Application
     {
         if (Exiting) return;
         Updates?.Dispose();
+        _idleRelease?.Stop();
         Exiting = true; _usageCts.Cancel(); Lifetime.Cancel(); FlushSettings();
         _settingsWindow?.Hide();
         var decks = Decks.ToList();
@@ -608,7 +615,7 @@ public partial class App : Application
         Monitor?.Dispose();
         SensorGuard.Finish();
         Usage?.Dispose();
-        Prices?.Dispose();
+        _prices?.Dispose();
         FinishWriting();
         _mutex?.Dispose();
         base.OnExit(e);

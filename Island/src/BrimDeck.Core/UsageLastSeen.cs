@@ -220,6 +220,41 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
 
     private static string Text(string? text) => text is null ? "" : text.Length > MaxTextLength ? text[..MaxTextLength] : text;
 
+    // The persisted view only needs one total per day / model / billing mode.
+    // Avoid building a group containing every token entry on each background sync.
+    private sealed class DailyTotals
+    {
+        public long Input, Read, Write, Hour, Output;
+        public decimal Cost;
+
+        public void Add(TokenEntry entry)
+        {
+            checked
+            {
+                Input += entry.Input;
+                Read += entry.CacheRead;
+                Write += entry.CacheWrite;
+                Hour += entry.CacheWriteHour;
+                Output += entry.Output;
+                Cost += entry.ReportedCostUsd ?? 0;
+            }
+        }
+    }
+
+    private static IEnumerable<StoredDay> SummarizeDays(List<TokenEntry> entries)
+    {
+        var days = new Dictionary<(DateTime Day, string Model, string? PriceModel, bool Fitted, bool Fast, bool Reported), DailyTotals>();
+        foreach (var entry in entries)
+        {
+            var key = (entry.Time.Wall().Date, entry.Model, entry.PriceModel, entry.FittedCost, entry.Fast, entry.ReportedCostUsd is not null);
+            if (!days.TryGetValue(key, out var total)) days[key] = total = new();
+            total.Add(entry);
+        }
+        foreach (var (key, total) in days)
+            yield return new StoredDay(key.Day, Text(key.Model), key.PriceModel is null ? null : Text(key.PriceModel),
+                total.Input, total.Read, total.Write, total.Hour, total.Output, key.Reported ? total.Cost : null, key.Fitted, key.Fast);
+    }
+
     private static StoredProvider? Slim(ProviderSnapshot snapshot, DateTimeOffset now)
     {
         // A reading that is itself the previous run's is not a reading of this one.
@@ -228,10 +263,7 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
             metric.Kind, Text(metric.Label), Text(metric.Id), metric.Window, metric.Percent, metric.Amount, metric.Total, metric.Used, Text(metric.Currency), Text(metric.Unit),
             metric.Unlimited, metric.ResetAt, metric.ExpiresAt, metric.AtLeast, metric.TotalIsTarget, metric.Period) { Start = metric.Start }).ToList();
         if (metrics.Count == 0 && !snapshot.UsageAvailable) return null;
-        var groups = snapshot.Entries.GroupBy(entry => (Day: entry.Time.Wall().Date, entry.Model, entry.PriceModel, entry.FittedCost, entry.Fast, Reported: entry.ReportedCostUsd is not null))
-            .Select(group => new StoredDay(group.Key.Day, Text(group.Key.Model), group.Key.PriceModel is null ? null : Text(group.Key.PriceModel), group.Sum(entry => entry.Input), group.Sum(entry => entry.CacheRead),
-                group.Sum(entry => entry.CacheWrite), group.Sum(entry => entry.CacheWriteHour), group.Sum(entry => entry.Output),
-                group.Key.Reported ? group.Sum(entry => entry.ReportedCostUsd ?? 0) : null, group.Key.FittedCost, group.Key.Fast))
+        var groups = SummarizeDays(snapshot.Entries)
             .GroupBy(day => day.Day).OrderByDescending(day => day.Key);
         // Whole days, newest first, up to MaxGroups; a day that does not fit and every earlier one are left out, and the totals then
         // start the day after it. A single day over the limit leaves the source with no totals rather than a part of that day's.

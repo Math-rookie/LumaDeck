@@ -1,6 +1,14 @@
-# LumaDeck 0.2.7
+# LumaDeck 0.2.9
 
 Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。两部分的许可和声明分别保留在 Dock 和 Island 目录中。
+
+## 空闲内存管理
+
+启动、首次同步完成或关闭面板和设置后，LumaDeck 会等到界面空闲，再清理可重新生成的监控绘图和已过期的用量页面。当前有效的用量页面仍留在内存里，方便下次展开。优先保证流畅度的内存策略会跳过这轮清理。
+
+Codex 日志使用紧凑的记录标识，保留原时间、时区偏移和去重信息。保存上次用量时，程序直接累计每日各模型的用量和费用。停止采样后，监控程序会在最后一个计数器移除时释放该查询的读数缓冲区。
+
+这些清理操作仅针对 LumaDeck 自身。历史用量、个人设置和监控采样频率保持不变。
 
 ## 统一设置
 
@@ -120,7 +128,7 @@ ISCC.exe .\Installer\LumaDeck.iss
 更新客户端只接受此项目正式发布渠道的 Windows x64 版本。发布者使用 PowerShell 7 在原签名电脑、原 Windows 账户下运行下列命令。脚本只生成本地清单，不联网。正式发布时，标签使用 v 加三段版本号，安装包、签名清单和对应源码一同附在同一正式 Release 上。旧客户端仍需手动安装首个支持此功能的版本。
 
 ~~~powershell
-.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.7
+.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.9
 dotnet run --project .\tests\UpdateChecks\UpdateChecks.csproj -c Release -- .\outputs\LumaDeck-Setup.exe
 ~~~
 

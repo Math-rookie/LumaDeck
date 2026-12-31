@@ -13,6 +13,43 @@ public sealed record Quota(string Label, double UsedPercent, DateTimeOffset? Res
 public sealed record TokenEntry(string Key, DateTimeOffset Time, string Model,
     long Input, long CacheRead, long CacheWrite, long CacheWriteHour, long Output, decimal? ReportedCostUsd = null, bool FittedCost = false)
 {
+    // Keep the original offset as well as wall-clock ticks: DateTimeOffset equality
+    // alone would merge two distinct keys that happen to denote the same instant.
+    // Only Codex pays for a packed key. Other providers retain their original string.
+    private sealed record CodexKey(long Ticks, TimeSpan Offset, UInt128 Digest)
+    {
+        public override string ToString() => string.Create(CultureInfo.InvariantCulture,
+            $"codex:{new DateTimeOffset(Ticks, Offset):O}:{Digest:X32}");
+    }
+
+    private static object Pack(string value)
+    {
+        // Public construction, deconstruction and with { Key = ... } must round-trip
+        // exactly, including noncanonical keys from external sources.
+        if (value is { Length: 72 } && value.StartsWith("codex:", StringComparison.Ordinal) && value[39] == ':' &&
+            DateTimeOffset.TryParseExact(value.AsSpan(6, 33), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var instant) &&
+            UInt128.TryParse(value.AsSpan(40), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var digest))
+        {
+            var packed = new CodexKey(instant.Ticks, instant.Offset, digest);
+            if (packed.ToString() == value) return packed;
+        }
+        return value;
+    }
+
+    private readonly object _identity = Pack(Key);
+    public string Key
+    {
+        get => _identity is CodexKey packed ? packed.ToString() : (string)_identity;
+        init => _identity = Pack(value);
+    }
+    internal object Identity => _identity;
+    internal bool KeyStartsWith(string prefix) => _identity is CodexKey && prefix.Length <= "codex:".Length
+        ? "codex:".StartsWith(prefix, StringComparison.Ordinal) : Key.StartsWith(prefix, StringComparison.Ordinal);
+
+    internal TokenEntry(UInt128 digest, DateTimeOffset time, string model, long input, long cached, long write, long output)
+        : this("", time, model, input, cached, write, 0, output)
+        => _identity = new CodexKey(time.Ticks, time.Offset, digest);
+
     public long Total => Input + CacheRead + CacheWrite + CacheWriteHour + Output;
     // The name to look the price up by when the record names the model its own way; null prices it by Model. WorkBuddy names a
     // model by its channel ("hy4-free") and keeps the model's own name apart ("Hy4", the catalog's tencent/hy4).

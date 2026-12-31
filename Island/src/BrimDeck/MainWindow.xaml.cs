@@ -916,6 +916,14 @@ public partial class MainWindow : Window
         // DashboardUsage selects the matching login revision even when an earlier refresh finishes late.
         var previous = Snapshots;
         Snapshots = snapshots; _updatedAt = DateTimeOffset.Now;
+        // A build key owns the previous round, including the entire history.
+        // If a refresh arrives after collapse that build can no longer hit.
+        if (!_expanded && !_preview && _usageBuilt is not null && !ReferenceEquals(previous, snapshots))
+        {
+            _usageBuilt = null;
+            _usageDirty = true;
+            _app.ScheduleIdleRelease();
+        }
         if (!partial) FirstReadEnded();
         // A sync also updates the detailed usage page, even when nothing in the compact row changed.
         // Keep the existing carousels, text rasters and agents alive across those refreshes.
@@ -1109,6 +1117,7 @@ public partial class MainWindow : Window
         WatchOutsidePress(false);
         // 展开期间到达的天气变更此前被跳过：收起时补画一次，紧凑徽标不会停在旧温度。
         if (!_app.MemoryPlan.KeepCaches) DirectTextRenderer.ReleaseImages();
+        _app.ScheduleIdleRelease();
     }
 
     // The panel has just closed and the collapsed shape is laid out. The unread notices, the coding agents' sessions, the planner
@@ -1674,6 +1683,7 @@ public partial class MainWindow : Window
             foreach (var deck in _app.Decks) deck.SetSnapshots(result);
             KeepLastSeen(result);
             _app.CheckQuotas(result);
+            _app.FirstUsageReadCompleted();
         }
         catch (OperationCanceledException) { }
         // A read that failed in a way the sources did not expect leaves the panels with what they showed; the next one tries again.

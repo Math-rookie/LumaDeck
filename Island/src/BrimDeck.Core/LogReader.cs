@@ -1,5 +1,6 @@
 // BrimDeck Lite | adapted from BrimDeck v1.4.4 for personal use.
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -18,10 +19,13 @@ public sealed partial class LogReader
         public long Length, Offset;
         public DateTime Modified;
         public readonly List<TokenEntry> Entries = [];
-        public JsonElement Quota;
+        // Only the latest reading of each file is needed. A reusable UTF-8 copy
+        // avoids cloning the entire JSON object graph on each token event.
+        public byte[] Quota = [];
         public DateTimeOffset? QuotaTime;
         public int Errors;
-        public string Model = "unknown", LastTotal = "";
+        public string Model = "unknown";
+        public byte[] LastTotal = [];
         // Codex: whether the thread's latest settings asked for fast mode.
         public bool Fast;
     }
@@ -59,7 +63,7 @@ public sealed partial class LogReader
         List<TokenEntry>? appended = null;
         int count = 0, errors = 0;
         var scratch = new AppendedLines.Scratch();
-        JsonElement latestQuota = default;
+        byte[]? latestQuota = null;
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
         foreach (var folder in roots.SelectMany(dataRoot => folders.Select(name => Path.Combine(dataRoot, name))))
         {
@@ -121,7 +125,7 @@ public sealed partial class LogReader
         foreach (var gone in cache.Keys.Where(file => !visited.Contains(file)).ToList()) { cache.Remove(gone); changed = true; }
         if (changed)
         {
-            var entries = new Dictionary<string, TokenEntry>();
+            var entries = new Dictionary<object, TokenEntry>();
             DateTimeOffset? next = null;
             foreach (var cached in cache.Values)
                 foreach (var entry in cached.Entries)
@@ -129,16 +133,16 @@ public sealed partial class LogReader
                     if (entry.Time > now && entry.Total > 0 && (next is null || entry.Time < next)) next = entry.Time;
                     if (entry.Time < cutoff || entry.Time > now || entry.Total <= 0) continue;
                     // Streaming Claude records can repeat an id across files; keep its most complete usage.
-                    if (!entries.TryGetValue(entry.Key, out var old) || entry.Total >= old.Total) entries[entry.Key] = entry;
+                    if (!entries.TryGetValue(entry.Identity, out var old) || entry.Total >= old.Total) entries[entry.Identity] = entry;
                 }
             _merged[id] = merged = (cutoff, next, entries.Values.OrderBy(x => x.Time).ToList());
         }
         else if (appended is not null)
         {
             // Published lists belong to the previous snapshots. Never extend them in place.
-            var tail = new Dictionary<string, TokenEntry>();
+            var tail = new Dictionary<object, TokenEntry>();
             foreach (var entry in appended)
-                if (!tail.TryGetValue(entry.Key, out var old) || entry.Total >= old.Total) tail[entry.Key] = entry;
+                if (!tail.TryGetValue(entry.Identity, out var old) || entry.Total >= old.Total) tail[entry.Identity] = entry;
             var entries = new List<TokenEntry>(merged.Entries.Count + tail.Count);
             entries.AddRange(merged.Entries);
             entries.AddRange(tail.Values.OrderBy(entry => entry.Time));
@@ -150,10 +154,11 @@ public sealed partial class LogReader
             : Loc.T("未找到本机会话记录。", "No local session records were found.");
         result.UsageComplete = errors == 0;
         if (errors > 0) result.UsageNote += Loc.T($" · {errors} 处记录未能读取", " · " + Loc.Count(errors, "record", "records") + " could not be read");
-        if (latestQuota.ValueKind == JsonValueKind.Object)
+        if (latestQuota is not null)
         {
-            result.Quotas = QuotaParser.Codex(latestQuota, result.QuotaTime ?? now, false);
-            result.Plan = latestQuota.Get("plan_type").Text();
+            using var document = JsonDocument.Parse(latestQuota);
+            result.Quotas = QuotaParser.Codex(document.RootElement, result.QuotaTime ?? now, false);
+            result.Plan = document.RootElement.Get("plan_type").Text();
             result.Source = Loc.T("本地配额快照", "Local quota snapshot");
             result.Status = Loc.T("本地记录", "Local records");
         }
@@ -184,7 +189,7 @@ public sealed partial class LogReader
     private static readonly byte[][] CodexKeys = ["\"token_count\""u8.ToArray(), "\"turn_context\""u8.ToArray(), "\"thread_settings_applied\""u8.ToArray()];
     private static void Add(CacheItem item, TokenEntry entry)
     {
-        if (item.Entries.Count > 0 && item.Entries[^1].Key == entry.Key) { if (entry.Total >= item.Entries[^1].Total) item.Entries[^1] = entry; }
+        if (item.Entries.Count > 0 && Equals(item.Entries[^1].Identity, entry.Identity)) { if (entry.Total >= item.Entries[^1].Total) item.Entries[^1] = entry; }
         else item.Entries.Add(entry);
     }
 
@@ -209,14 +214,22 @@ public sealed partial class LogReader
                 if (type != "event_msg" || payload.Get("type").Text() != "token_count" || time is null) return;
                 var limits = payload.Get("rate_limits");
                 if (limits.ValueKind == JsonValueKind.Object && (limits.Get("limit_id").Text() is "" or "codex") && (item.QuotaTime is null || time >= item.QuotaTime))
-                { item.Quota = limits.Clone(); item.QuotaTime = time; }
+                {
+                    var quota = JsonMarshal.GetRawUtf8Value(limits);
+                    if (item.Quota.Length != quota.Length) item.Quota = new byte[quota.Length];
+                    quota.CopyTo(item.Quota);
+                    item.QuotaTime = time;
+                }
                 var usageInfo = payload.Get("info");
                 var cumulative = usageInfo.Get("total_token_usage");
-                var identity = cumulative.ValueKind == JsonValueKind.Object ? cumulative.GetRawText() : "";
-                if (identity.Length > 0)
+                // Compare exactly the UTF-8 bytes that feed the digest. Reuse the
+                // per-file buffer and never retain a slice of the JSON line.
+                var identity = cumulative.ValueKind == JsonValueKind.Object ? JsonMarshal.GetRawUtf8Value(cumulative) : default;
+                if (!identity.IsEmpty)
                 {
-                    if (identity == item.LastTotal) return;
-                    item.LastTotal = identity;
+                    if (identity.SequenceEqual(item.LastTotal)) return;
+                    if (item.LastTotal.Length != identity.Length) item.LastTotal = new byte[identity.Length];
+                    identity.CopyTo(item.LastTotal);
                 }
                 var usage = usageInfo.Get("last_token_usage");
                 if (usage.ValueKind != JsonValueKind.Object || time < item.Cutoff) return;
@@ -228,8 +241,8 @@ public sealed partial class LogReader
                 // Timestamp + cumulative counters deduplicate history copied into a fork. The counters are kept as a digest of their
                 // text: the same text gives the same key in every copy, at a tenth of the size.
                 Span<byte> digest = stackalloc byte[32];
-                HashCodexUsage(identity.Length > 0 ? JsonMarshal.GetRawUtf8Value(cumulative) : default, JsonMarshal.GetRawUtf8Value(usage), digest);
-                Add(item, new($"codex:{time:O}:{Convert.ToHexString(digest[..16])}", time.Value, item.Model, input - cached - write, cached, write, 0, output) { Fast = item.Fast });
+                HashCodexUsage(identity, JsonMarshal.GetRawUtf8Value(usage), digest);
+                Add(item, new(BinaryPrimitives.ReadUInt128BigEndian(digest), time.Value, item.Model, input - cached - write, cached, write, output) { Fast = item.Fast });
             }
         }
         catch (JsonException) { item.Errors++; }

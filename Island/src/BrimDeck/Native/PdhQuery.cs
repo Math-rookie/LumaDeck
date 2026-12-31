@@ -46,7 +46,7 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
         if (!_counters.Remove(path, out var counter)) return;
         PdhRemoveCounter(counter.Handle);
         _instanceCount -= counter.Count;
-        if (_counters.Count == 0) _names.Clear();
+        if (_counters.Count == 0) ReleaseBuffers();
     }
 
     // Takes a reading of every counter. False when the query failed as a whole.
@@ -110,15 +110,30 @@ internal sealed class PdhQuery : IDisposable, ICounterSource
     private void Grow(uint size)
     {
         if (size <= _capacity) return;
+        // Allocate first so a failed grow cannot leave a freed pointer in the query.
+        var next = Marshal.AllocHGlobal(checked((int)size));
         if (_buffer != IntPtr.Zero) Marshal.FreeHGlobal(_buffer);
-        _buffer = Marshal.AllocHGlobal((int)size); _capacity = size;
+        _buffer = next; _capacity = size;
+    }
+
+    // Called on the sampling thread after the last counter has detached.
+    // Read/Grow will size a new buffer if monitoring is requested again.
+    private void ReleaseBuffers()
+    {
+        if (_buffer != IntPtr.Zero) Marshal.FreeHGlobal(_buffer);
+        _buffer = IntPtr.Zero;
+        _capacity = 0;
+        _instanceCount = 0;
+        _names.Clear();
+        _names.TrimExcess();
+        if (_name.Length > 128) _name = new char[128];
     }
 
     public void Dispose()
     {
         if (_query != IntPtr.Zero) { PdhCloseQuery(_query); _query = IntPtr.Zero; }
-        if (_buffer != IntPtr.Zero) { Marshal.FreeHGlobal(_buffer); _buffer = IntPtr.Zero; _capacity = 0; }
-        _counters.Clear(); _names.Clear();
+        _counters.Clear();
+        ReleaseBuffers();
     }
 
     // PDH_FMT_COUNTERVALUE_ITEM_W: the name pointer, then PDH_FMT_COUNTERVALUE (status, padding, the double).

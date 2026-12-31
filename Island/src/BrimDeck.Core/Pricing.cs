@@ -557,8 +557,8 @@ public sealed partial class Pricing : IDisposable
 
     private MatchedPrice MatchCached(TokenEntry entry)
     {
-        byte kind = entry.Key.StartsWith("ag:", StringComparison.Ordinal) ? (byte)1
-            : entry.Key.StartsWith("kimi:", StringComparison.Ordinal) ? (byte)2 : (byte)0;
+        byte kind = entry.KeyStartsWith("ag:") ? (byte)1
+            : entry.KeyStartsWith("kimi:") ? (byte)2 : (byte)0;
         var cache = _matched;
         var cacheKey = (entry.Model, entry.PriceModel, kind);
         if (cache.TryGetValue(cacheKey, out var cached)) return cached;

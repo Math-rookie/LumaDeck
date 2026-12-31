@@ -130,7 +130,11 @@ public partial class MainWindow
         if (filters.TryGetValue((days, start), out var kept)) return kept;
         // A new date or a new day count replaces what was kept: few filters are asked for at once.
         if (filters.Count >= 4) filters.Clear();
-        return filters[(days, start)] = snapshot.Entries.Where(x => x.Time >= start).ToList();
+        // Published entries and the price/total readers are read-only. A window
+        // covering every record need not retain another array of references.
+        var entries = snapshot.Entries;
+        return filters[(days, start)] = entries.TrueForAll(x => x.Time >= start)
+            ? entries : entries.FindAll(x => x.Time >= start);
     }
 
     // The cheap part of a render: clock, gear tooltip and the synchronization button. Run on every expansion.
@@ -197,6 +201,7 @@ public partial class MainWindow
         _resetLabels.Clear();
         _seconds.Stop();
         _usageForm = "";
+        if (_modelScroll is { IsLoaded: true }) _modelScrollOffset = _modelScroll.VerticalOffset;
         _modelScroll = null;
         _usageDirty = true;
         ModelToolbar.Children.Clear();
@@ -917,7 +922,8 @@ public partial class MainWindow
         }
         var arrow = Mark("›", layout.Foot + 1, Look.Tertiary); arrow.HorizontalAlignment = HorizontalAlignment.Right;
         Grid.SetColumn(arrow, 3); row.Children.Add(arrow);
-        var link = DetailLink(row, Loc.T($"查看 {entry.Name} {label}明细", $"Show {entry.Name} {label.ToLowerInvariant()} details"), () => OpenModelDetails(snapshot.Id, days));
+        var provider = snapshot.Id;
+        var link = DetailLink(row, Loc.T($"查看 {entry.Name} {label}明细", $"Show {entry.Name} {label.ToLowerInvariant()} details"), () => OpenModelDetails(provider, days));
         // Extend the highlight into the column inset without shifting the aligned totals.
         link.Padding = new Thickness(6, 0, 6, 0);
         link.Margin = new Thickness(-6, 0, -6, 0);

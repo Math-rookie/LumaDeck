@@ -57,9 +57,46 @@ Check(!initial.LiveQuota && initial.Quotas.Count == 2 &&
 File.AppendAllText(log, Logs.Event(now.AddMinutes(-3), 2740));
 var next = await Read();
 Check(initial.Entries.Count == 1 && next.Entries.Count == 2 && next.Entries.Sum(t => t.Total) == 2740, "incremental append and immutable previous round");
-Check((await Read()).Entries.Count == 2, "unchanged log");
+var unchanged = await Read();
+Check(unchanged.Entries.Count == 2 && ReferenceEquals(next.Entries, unchanged.Entries),
+    "unchanged, already-normalized history reuses the published list");
 File.WriteAllText(Path.Combine(archive, "fork.jsonl"), Logs.Context + first);
 Check((await Read()).Entries.Count == 2, "archived fork deduplication");
+
+// Independent legacy key formula. Preserve all 128 digest bits, the original
+// timestamp precision and offset, even when two offsets denote the same instant.
+static string LegacyKey(string record)
+{
+    using var parsed = System.Text.Json.JsonDocument.Parse(record);
+    var timestamp = parsed.RootElement.GetProperty("timestamp").GetDateTimeOffset();
+    var fields = parsed.RootElement.GetProperty("payload").GetProperty("info");
+    var raw = fields.GetProperty("total_token_usage").GetRawText() + ":" + fields.GetProperty("last_token_usage").GetRawText();
+    var bytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw));
+    return $"codex:{timestamp:O}:{Convert.ToHexString(bytes.AsSpan(0, 16))}";
+}
+Check(one.Key == LegacyKey(first), "Codex public key matches legacy text");
+var copy = new TokenEntry(one.Key, one.Time, one.Model, one.Input, one.CacheRead, one.CacheWrite, one.CacheWriteHour, one.Output);
+Check(copy == one && copy.GetHashCode() == one.GetHashCode() && (one with { Key = one.Key }) == one,
+    "Codex public construction and copying preserve equality");
+Check((one with { Time = now }).Key == one.Key && (one with { Key = "ag:fixture" }).Key == "ag:fixture" &&
+    (one with { Key = one.Key + "!" }).Key == one.Key + "!", "independent key and time, opaque keys retained");
+var keyRoot = Path.Combine(root, "key-history");
+var keyFolder = Directory.CreateDirectory(Path.Combine(keyRoot, "sessions")).FullName;
+var keyFile = Path.Combine(keyFolder, "partial.jsonl");
+var offsetTime = now.AddHours(-1).AddTicks(1234567).ToOffset(TimeSpan.FromMinutes(345));
+var positive = Logs.Event(offsetTime, 1370);
+var negative = Logs.Event(offsetTime.ToOffset(TimeSpan.FromMinutes(-210)), 1370);
+var otherDigest = Logs.Event(offsetTime, 1371);
+var keyReader = new LogReader();
+File.WriteAllText(keyFile, Logs.Context + positive);
+var previousKeys = keyReader.Read(ProviderId.Codex, keyRoot, now);
+File.AppendAllText(keyFile, otherDigest);
+File.WriteAllText(Path.Combine(keyFolder, "other.jsonl"), Logs.Context + negative);
+File.WriteAllText(Path.Combine(keyFolder, "copy.jsonl"), Logs.Context + positive);
+var keyRound = keyReader.Read(ProviderId.Codex, keyRoot, now);
+Check(keyRound.Entries.Count == 3 && keyRound.Entries.Select(t => t.Key).ToHashSet().SetEquals(
+    new[] { LegacyKey(positive), LegacyKey(negative), LegacyKey(otherDigest) }), "offset-aware identity, differing digest and identical fork");
+Check(previousKeys.Entries.Single().Key == LegacyKey(positive), "merging a changed log preserves previous key and snapshot");
 
 // March 31, including the leap day before the month. A 30-day initial load cannot cover March 1.
 var days = new[] { 31, 30, 29, 7, 6 };
@@ -168,6 +205,27 @@ cache.Save([full], settings);
 var saved = cache.Load(settings).Single();
 Check(saved.LastSeenAt != null && !saved.LiveQuota && saved.Entries.Sum(e => e.Total) == full.Entries.Sum(e => e.Total) &&
       prices.Summarize(saved.Entries).Amount == prices.Summarize(full.Entries).Amount, "restored daily totals marked stale");
+// Restoration must keep independent billing groups and all token categories.
+var summary = new UsageLastSeen(Path.Combine(own, "summary-check.json"), () => now);
+var grouped = new ProviderSnapshot(ProviderId.Codex)
+{
+    UsageAvailable = true, UsageComplete = true, UsageStart = today.AddDays(-2),
+    Entries = [
+        one with { CacheWriteHour = 5, ReportedCostUsd = 1.1m },
+        one with { CacheWriteHour = 2, ReportedCostUsd = 2.2m },
+        one with { Fast = true }, one with { PriceModel = "test/alternate" },
+        one with { ReportedCostUsd = 0m, FittedCost = true }, one,
+        one with { Time = one.Time.AddDays(-1) }
+    ]
+};
+summary.Save([grouped], settings);
+var restoredDays = summary.Load(settings).Single().Entries;
+var paid = restoredDays.Single(e => e.ReportedCostUsd == 3.3m);
+Check(restoredDays.Count == 6 && paid.CacheWriteHour == 7 && paid.Output == 2 * one.Output &&
+      paid.Input == 2 * one.Input && paid.CacheWrite == 2 * one.CacheWrite && paid.CacheRead == 2 * one.CacheRead &&
+      restoredDays.Count(e => e.Fast) == 1 && restoredDays.Count(e => e.FittedCost && e.ReportedCostUsd == 0m) == 1 &&
+      restoredDays.Count(e => e.PriceModel == "test/alternate") == 1 && restoredDays.Count(e => e.ReportedCostUsd is null) == 4,
+      "daily summary retains days, billing variants, reported zero and cache buckets");
 string json = File.ReadAllText(cacheFile);
 Check(!json.Contains(FixtureHttp.FakeToken) && !json.Contains("fixture-message-ignored") && !json.Contains("current.jsonl"),
       "aggregate cache contains no fixture credentials, messages or path");

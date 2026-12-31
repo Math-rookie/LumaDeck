@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.7 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.9 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots."""
 from ctypes import *
 from ctypes.wintypes import *

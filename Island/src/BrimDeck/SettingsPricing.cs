@@ -79,8 +79,14 @@ public sealed partial class SettingsWindow
 
     // Everything on the page except the table: title, description, toolbar, search and the footer.
     private double PriceTableHeight => Math.Max(220, ActualHeight / _zoom - 288);
+    private bool _watchingPrices;
     private void ModelPrices()
     {
+        if (!_watchingPrices)
+        {
+            _app.Prices.Changed += PricesChanged;
+            _watchingPrices = true;
+        }
         // Sits directly under the page title, closer to it than the usual gap below a title.
         var description = TextLine(Loc.T("用量和历史统计中的费用按模型单价估算，手动设置的价格优先。公开价表只在你确认后从 OpenRouter 下载。",
             "Costs in usage and history are estimates. Custom prices take priority. The public price list is downloaded from OpenRouter only after you confirm."),12,TextSecondary);
