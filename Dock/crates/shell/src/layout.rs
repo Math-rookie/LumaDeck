@@ -234,6 +234,15 @@ pub fn follow_island(edge: Edge, at: (f32, f32), was: Rect, is: Rect) -> (f32, f
     let ((x, y), (was, is), (len, _)) = (edge.turn(at), (edge.turn((was.x, was.y)).0, edge.turn((is.x, is.y)).0), edge.turn((is.w, is.h)));
     edge.turn((is + (x - was).clamp(0.0, len), y))
 }
+/// The gap follows the visible status capsule, or the usable bottom edge
+/// while the Dock is withdrawn. Keep both edges in DIPs until surface::px.
+pub fn reminder(ctx: Ctx, status: Option<Rect>, visible: bool, (w, h): (f32, f32)) -> Rect {
+    const REMINDER_GAP: f32 = 6.0;
+    let right = status.map_or(ctx.w - MARGIN, |r| r.right());
+    let bottom = status.filter(|_| visible).map_or(ctx.h, |r| r.y) - REMINDER_GAP;
+    rect(right - w, bottom - h, w, h)
+}
+
 /// A corner of the screen, clear of the bar.
 pub fn corner(st: &State, ctx: Ctx, c: Corner, s: (f32, f32)) -> Rect {
     let left = matches!(c, Corner::TopLeft | Corner::BottomLeft);
@@ -316,6 +325,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn luma_reminders_align_to_status_with_six_dip_gap() {
+        let sh = shared();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let (mut ctx, mut st) = screen(2241.0 / scale, 1501.0 / scale);
+            st.cfg.for_preview();
+            for mode in [FusionLayout::Split, FusionLayout::Merged, FusionLayout::Dock, FusionLayout::Top] {
+                st.cfg.general.fusion = mode;
+                for distance in [0.0, 3.0, 17.0] {
+                    st.cfg.bar.distance = distance;
+                    let bar = islands(&st, &sh, &mut ctx, None);
+                    let status = bar.iter().find(|p| p.0 == Island::Status).map(|p| p.1);
+                    assert_eq!(status.is_some(), mode != FusionLayout::Top);
+                    for visible in [true, false] {
+                        let expected = if visible && status.is_some() { ctx.h - distance - 40.0 } else { ctx.h };
+                        for w in [40.0, 77.0, 144.0, 200.0, 262.0, 270.0] {
+                            let r = reminder(ctx, status, visible, (w, 40.0));
+                            assert!((expected - r.bottom() - 6.0).abs() < 0.001);
+                            assert!((ctx.w - 8.0 - r.right()).abs() < 0.001);
+                            let px = crate::surface::px(r, scale);
+                            assert!(((expected * scale).round() - px.bottom() - 6.0 * scale).abs() <= 1.0);
+                            if let Some(s) = status {
+                                assert_eq!(px.right(), crate::surface::px(s, scale).right());
+                            }
+                        }
+                    }
+                }
+            }
+            let moved = rect(640.0, 565.0, 203.0, 40.0);
+            let r = reminder(ctx, Some(moved), true, (270.0, 40.0));
+            assert_eq!((r.right(), r.bottom()), (843.0, 559.0));
         }
     }
     #[test]

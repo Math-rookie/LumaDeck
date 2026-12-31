@@ -781,14 +781,24 @@ fn app_windows(ui: &mut Ui, id: &str) {
         ui.out.body = Some((area.inset(10.0, 10.0), list.len() as f32 * WINDOW_ROW));
         return;
     }
+    let mut close = None;
     for (n, (w, r)) in list.iter().zip(grid.cards).enumerate() {
-        // The title and minimized state belong to the accessible target, outside the picture.
-        window_target(ui, id, w, r, n, PREVIEW_RADIUS);
+        let title = window_target(ui, id, w, r, n, PREVIEW_RADIUS);
         preview(ui, w, preview_image(r, ui.p.scale), player);
+        if st.pointed == Some(w.hwnd) {
+            // Never extend a close target into a neighbouring narrow or very shallow preview.
+            let side = 24.0f32.min(r.w - 8.0).min(r.h - 8.0);
+            if side >= 16.0 {
+                close = Some((rect(r.right() - 4.0 - side, r.y + 4.0, side, side), w.hwnd, title));
+            }
+        }
+    }
+    // The input layer draws above DWM. Append last so the original targets keep their indices.
+    if let Some((r, hwnd, title)) = close {
+        ui.spot(r, &format!("关闭窗口 · {title}"), r.h / 2.0, Act::CloseWindow(hwnd)).glow = None;
     }
 }
 
-/// The whole tile switches windows. This edition does not offer to close other applications.
 fn window_target(ui: &mut Ui, id: &str, w: &Win, r: Rect, n: usize, radius: f32) -> String {
     let title = if w.title.trim().is_empty() { format!("{} · {}", ui.st.app_name(id), n + 1) } else { w.title.clone() };
     let on = w.hwnd == ui.st.active;
@@ -847,12 +857,20 @@ pub fn body(ui: &mut Ui, w: &What) {
     let mut a = ui.p.area();
     if let What::Windows(id) = w {
         let icon = IconRef::App(id.clone());
+        let mut close = None;
         for (n, w) in st.windows_on(id, ui.ctx.monitor).into_iter().enumerate() {
             let r = a.cut_top(WINDOW_ROW).inset(2.0, 2.0);
             let title = window_target(ui, id, w, r, n, 15.0);
             let mut line = r.inset(10.0, 0.0);
             ui.picture(&icon, line.cut_left(32.0).center(24.0, 24.0));
+            if st.pointed == Some(w.hwnd) {
+                close = Some((line.cut_right(30.0).center(24.0, 24.0), w.hwnd, format!("关闭窗口 · {title}")));
+            }
             window_list_title(ui, w, line, &title);
+        }
+        if let Some((r, hwnd, name)) = close {
+            ui.p.icon(g::CLOSE, r, 14.0, ui.c.text);
+            ui.spot(r, &name, 12.0, Act::CloseWindow(hwnd));
         }
         return;
     }
@@ -1064,6 +1082,33 @@ mod tests {
     }
 
     #[test]
+    fn luma_preview_close_has_a_separate_hover_target_without_changing_the_image() {
+        let easel = Easel::new();
+        let mut st = example();
+        st.cfg.for_preview();
+        st.owner.insert(2, "Player".into());
+        st.wins.push(Win { hwnd: 2, minimized: true, ..st.wins[0].clone() });
+        let ctx = Ctx { apps: 1, monitor: 1, w: 1366.0, h: 768.0 };
+        let what = What::Windows("Player".into());
+        let dim = size(&st, ctx, &what);
+        let base = easel.draw(&st, ctx, dim, |ui| draw(ui, &what));
+        assert_eq!(base.spots.len(), 2);
+        for id in [1, 2] {
+            st.pointed = Some(id);
+            let out = easel.draw(&st, ctx, dim, |ui| draw(ui, &what));
+            assert_eq!(out.thumbs, base.thumbs);
+            assert_eq!(out.spots.len(), 3);
+            let button = &out.spots[2];
+            let card = &base.spots[(id - 1) as usize];
+            assert!(matches!(button.act, Act::CloseWindow(h) if h == id));
+            assert_eq!(button.r.center_point(), (card.r.right() - 16.0, card.r.y + 16.0));
+            assert_eq!(button.r.w, 24.0);
+            assert_eq!(button.r.h, 24.0);
+            assert!(button.tip.is_none());
+        }
+    }
+
+    #[test]
     fn luma_grouped_windows_have_individual_targets_even_when_minimized() {
         let easel = Easel::new();
         let mut st = example();
@@ -1118,6 +1163,12 @@ mod tests {
             assert!(s.r.h >= 36.0 && s.r.bottom() <= height);
         }
         assert!(list.spots.windows(2).all(|pair| pair[0].r.bottom() <= pair[1].r.y));
+        st.pointed = Some(17);
+        let hovered = easel.draw(&st, ctx, (view.w, height), |ui| body(ui, &what));
+        assert_eq!(hovered.spots.len(), 41);
+        let button = &hovered.spots[40];
+        assert!(matches!(button.act, Act::CloseWindow(17)));
+        assert!(list.spots[16].r.contains(button.r.cx(), button.r.cy()));
     }
 
     fn example() -> State {

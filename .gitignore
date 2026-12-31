@@ -34,6 +34,7 @@ config.toml
 !/Dock/.cargo/config.toml
 Smooth.toml
 *.json
+!/Integrations/DeepSeekHarness/package.json
 !/Island/src/BrimDeck.Core/catalog.json
 !/Island/src/BrimDeck.Core/Themes/*.json
 !/Island/src/BrimDeck.Core/Templates/theme-template.json

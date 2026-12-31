@@ -57,6 +57,11 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.push(None);
             v.push(if st.pins().iter().any(|p| p == id) { i(g::UNPIN, "从 Dock 取消固定", Act::Unpin(id.clone())) } else { i(g::PIN, "固定到 Dock", Act::Pin(id.clone())) });
             v.push(i(g::HIDE, "在 Dock 中隐藏", Act::HideApp(id.clone())));
+            if !st.close_targets.is_empty() {
+                let label = if st.close_targets.len() == 1 { "关闭窗口" } else { "关闭所有窗口" };
+                v.push(None);
+                v.push(i(g::CLOSE, label, Act::CloseGroup(st.close_targets.clone())));
+            }
             v
         }
         Menu::StartApp(id) => {
@@ -445,6 +450,51 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn with_windows() -> State {
+        use smooth_platform::wins::Win;
+        let mut st = crate::ui::tests::state();
+        for (hwnd, id, pid) in [(1, "Notes", 8), (2, "Notes", 8), (3, "Other", 8), (4, "Notes", 0), (5, "Notes", 9)] {
+            st.owner.insert(hwnd, id.into());
+            st.wins.push(Win { hwnd, pid, title: "Untitled".into(), exe: id.into(), aumid: String::new(), minimized: hwnd == 1, monitor: 0 });
+        }
+        st.away.push(5);
+        st
+    }
+
+    #[test]
+    fn luma_close_menu_matches_the_icon_scope_and_has_a_separate_last_row() {
+        let mut st = with_windows();
+        let ctx = crate::ui::tests::screen(1080.0);
+        for (m, label, expected) in
+            [(Menu::App("Notes".into()), "关闭所有窗口", vec![(1, 8), (2, 8)]), (Menu::One("Notes".into(), 1), "关闭窗口", vec![(1, 8)]), (Menu::App("Other".into()), "关闭窗口", vec![(3, 8)])]
+        {
+            st.close_targets = st.menu_close_targets(&m, ctx.monitor);
+            let rows = items(&st, ctx, &m);
+            assert!(rows[rows.len() - 2].is_none());
+            let last = rows.last().unwrap().as_ref().unwrap();
+            assert_eq!(last.label, label);
+            assert!(matches!(&last.act, Act::CloseGroup(targets) if *targets == expected));
+        }
+        for m in [Menu::App("Not running".into()), Menu::One("Notes".into(), 3), Menu::One("Notes".into(), 5), Menu::Bar] {
+            st.close_targets = st.menu_close_targets(&m, ctx.monitor);
+            assert!(st.close_targets.is_empty());
+            assert!(items(&st, ctx, &m).iter().flatten().all(|item| !matches!(item.act, Act::CloseGroup(_))));
+        }
+    }
+
+    #[test]
+    fn luma_close_menu_never_retargets_a_reused_handle_or_late_window() {
+        let mut st = with_windows();
+        let m = Menu::App("Notes".into());
+        st.close_targets = st.menu_close_targets(&m, 0);
+        st.wins[0].pid = 7;
+        st.wins[1].title = "Renamed".into();
+        st.away.clear();
+        assert_eq!(st.remaining_close_targets(&m, 0), [(2, 8)]);
+        st.owner.insert(2, "Other".into());
+        assert!(st.remaining_close_targets(&m, 0).is_empty());
+    }
+
     #[test]
     fn luma_bar_menu_only_offers_safe_local_actions() {
         let st = crate::ui::tests::state();

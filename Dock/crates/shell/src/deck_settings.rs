@@ -313,9 +313,7 @@ fn applications(st: &State, f: &mut Form) {
         f.toggle("titles", "在图标旁显示窗口标题", "仅在空间足够时显示", b.titles, |c, v| c.bar.titles = v);
     }
     f.toggle("labels", "悬停时显示应用名称", "", b.labels, |c, v| c.bar.labels = v);
-    f.toggle("badges", "消息红点与悬浮提醒", "Dock 收起时提示微信、QQ 和请求任务栏闪烁的应用。全屏时隐藏，不显示消息内容。", b.badges, |c, v| {
-        c.bar.badges = v
-    });
+    f.toggle("badges", "消息红点与悬浮提醒", "微信、QQ、应用闪烁与 AI 任务状态。全屏时隐藏，不显示消息正文。", b.badges, |c, v| c.bar.badges = v);
     hidden(st, f, false);
 }
 

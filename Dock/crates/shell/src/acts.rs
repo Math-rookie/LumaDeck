@@ -1,4 +1,4 @@
-//! Smooth preview. Only local panels, ordinary app launches and explicit window switches are dispatched.
+//! Dispatch only supported local actions, including explicit requests to switch or close Dock windows.
 use crate::app::{App, Tick};
 use crate::overlay::{floats, grows_from, Slot};
 use crate::state::*;
@@ -118,6 +118,42 @@ impl App {
         self.st.wins.iter().any(|w| w.hwnd == h && !desktop_companion(&w.exe) && !desktop_companion(&w.aumid) && self.st.owner.get(&h).is_none_or(|id| self.ordinary_app(id)))
     }
 
+    fn can_close_window(&self, h: isize) -> bool {
+        self.own_settings_window(h) || self.ordinary_window(h)
+    }
+
+    // Resolve only the visible preview or its app menu. A window opened after the menu
+    // appeared must never be included, even if it reused a handle from another process.
+    fn request_close(&mut self, a: Act, at: At) {
+        let targets = match (a, at.slot) {
+            (Act::CloseGroup(snapshot), Slot::Menu) if snapshot == self.st.close_targets => {
+                let Some(panel) = self.shown.menu.as_ref().filter(|p| p.monitor == at.monitor) else { return };
+                let What::Menu(m) = &panel.what else { return };
+                self.st.remaining_close_targets(m, at.monitor)
+            }
+            (Act::CloseWindow(h), Slot::Pop) => {
+                let Some(panel) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor) else { return };
+                let What::Windows(id) = &panel.what else { return };
+                let Some(w) = self.st.windows_on(id, at.monitor).into_iter().find(|w| w.hwnd == h) else { return };
+                vec![(w.hwnd, w.pid)]
+            }
+            _ => return,
+        };
+        // Give back focus only to an unrelated window. The target handles its own
+        // confirmation dialogs, cancellation or minimize-to-tray preference.
+        if targets.iter().any(|(h, _)| *h == self.before) {
+            self.before = 0;
+        }
+        self.leave_menu();
+        self.close(true);
+        for (h, pid) in targets {
+            if self.can_close_window(h) {
+                wins::close(h, pid);
+            }
+        }
+        self.after(Tick::Windows, 150);
+    }
+
     pub(crate) fn apply_autostart(&mut self, on: bool) {
         if !self.st.installed {
             return;
@@ -137,6 +173,9 @@ impl App {
     }
 
     pub fn act(&mut self, a: Act, at: At) {
+        if matches!(a, Act::CloseWindow(_) | Act::CloseGroup(_)) {
+            return self.request_close(a, at);
+        }
         // A menu is gone once something was chosen from it.
         let chosen = at.slot == Slot::Menu;
         if chosen {
@@ -151,6 +190,23 @@ impl App {
         let done = chosen && brings_nothing(&a);
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::OpenAi(n) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|h| h.ai == Some(n)) => {
+                if !self.chat_hint.ai.dismiss(n) {
+                    return;
+                }
+                self.dirty |= topic::TRAY;
+                if let Some(target) = n.target.filter(|target| {
+                    !self.quick_fixture()
+                        && Some(*target) == n.event.target(&self.st)
+                        && self.screen(at.monitor).is_some_and(|s| s.m.primary && !s.edge_blocked())
+                        && target.live()
+                        && self.ordinary_window(target.hwnd)
+                }) {
+                    wins::activate(target.hwnd);
+                    self.after(Tick::Windows, 150);
+                }
+                self.aside();
+            }
             Act::MoreFlashes if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|hint| hint.more > 0) => {
                 self.chat_hint.next_page();
                 self.dirty |= topic::APPS;
@@ -203,6 +259,9 @@ impl App {
                         }
                     }
                 }
+                let mut targets = self.st.menu_close_targets(&m, at.monitor);
+                targets.retain(|&(h, _)| self.can_close_window(h));
+                self.st.close_targets = targets;
                 self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
             }
             Act::Open(w @ What::Quick(Quick::Bluetooth | Quick::Sound)) if self.panel() == Some(&What::Widget(Island::Status)) => {

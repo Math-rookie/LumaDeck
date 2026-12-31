@@ -246,6 +246,7 @@ pub enum Act {
     OpenChat(&'static str),
     OpenFlash(crate::chat_hint::Flash),
     MoreFlashes,
+    OpenAi(crate::ai::Notice),
     App(String),
     /// Go to that second of the song.
     Seek(f64),
@@ -297,6 +298,8 @@ pub enum Act {
     /// Let go of the drive with that number, so that it can be pulled out.
     Eject(u32),
     CloseWindow(isize),
+    /// Only the windows identified when this app menu opened.
+    CloseGroup(Vec<(isize, u32)>),
     Media(os::media::Cmd),
     Timer(i64),
     Focus,
@@ -677,6 +680,7 @@ pub struct State {
     pub tasks: Vec<Task>,
     /// What the app whose menu is open offers in it.
     pub jumps: Vec<Group>,
+    pub close_targets: Vec<(isize, u32)>,
     /// It runs without a window, but with an icon in the notification area.
     pub in_tray: bool,
     pub order: Vec<String>,
@@ -815,8 +819,9 @@ pub struct State {
     /// The network that is forgotten if somebody says yes.
     pub wifi_forget: Option<String>,
     pub switch: Vec<isize>,
-    /// The window under the pointer in the switcher.
+    /// The window under the pointer in the switcher or a Dock preview.
     pub pointed: Option<isize>,
+    pub preview_close_hot: bool,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
@@ -915,6 +920,7 @@ impl State {
             agents: None,
             tasks: vec![],
             jumps: vec![],
+            close_targets: vec![],
             in_tray: false,
             order: vec![],
             taskbar_pins: vec![],
@@ -1016,6 +1022,7 @@ impl State {
             wifi_forget: None,
             switch: vec![],
             pointed: None,
+            preview_close_hot: false,
             monitor: 0,
             main: 0,
             bars: vec![],
@@ -1414,6 +1421,22 @@ impl State {
         } else {
             own
         }
+    }
+    /// A grouped icon represents only the windows its preview would show here.
+    /// An independent icon always identifies just one, even if more have opened.
+    pub fn menu_close_targets(&self, menu: &Menu, monitor: isize) -> Vec<(isize, u32)> {
+        let (id, one) = match menu {
+            Menu::App(id) => (id, None),
+            Menu::One(id, hwnd) => (id, Some(*hwnd)),
+            _ => return vec![],
+        };
+        self.windows_on(id, monitor).into_iter().filter(|w| w.pid != 0 && one.is_none_or(|h| w.hwnd == h)).map(|w| (w.hwnd, w.pid)).collect()
+    }
+    /// Joining the group while the menu was visible does not opt a window in.
+    pub fn remaining_close_targets(&self, menu: &Menu, monitor: isize) -> Vec<(isize, u32)> {
+        let mut current = self.menu_close_targets(menu, monitor);
+        current.retain(|target| self.close_targets.contains(target));
+        current
     }
     /// Of the small things that change the pill says only the last one.
     pub fn hush(&mut self) {

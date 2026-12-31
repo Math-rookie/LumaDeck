@@ -168,17 +168,18 @@ fn process_aumid(pid: u32) -> Option<String> {
         r.is_ok().then(|| text(&b))
     }
 }
-fn owner_of(h: HWND) -> Owner {
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        // Store apps live inside a frame that belongs to someone else, and are not in it while they are out of sight. The one
-        // whose frame it is must not be taken for them: ending it would close them all.
-        if class(h) == "ApplicationFrameWindow" {
-            pid = FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).map_or(0, self::pid);
-        }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+// Store apps can live inside another process's frame. If its child disappears,
+// never treat the host process as a replacement for the original application.
+fn window_app_pid(h: HWND) -> u32 {
+    if class(h) == "ApplicationFrameWindow" {
+        unsafe { FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).map_or(0, pid) }
+    } else {
+        pid(h)
     }
+}
+fn owner_of(h: HWND) -> Owner {
+    let pid = window_app_pid(h);
+    Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
 }
 
 impl Lister {
@@ -550,9 +551,25 @@ fn beside(all: &[crate::util::Monitor], from: isize, right: bool) -> Option<&cra
     let at = all.iter().position(|m| m.id == from)?;
     (all.len() > 1).then(|| all[(at + if right { 1 } else { all.len() - 1 }) % all.len()])
 }
-pub fn close(h: isize) {
+/// Ask the window to close just as its system menu does. Never restore it,
+/// bypass a disabled close command, or terminate an unresponsive process.
+pub fn close(h: isize, expected_pid: u32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    let target = hwnd(h);
+    if expected_pid == 0 || expected_pid == std::process::id() || !stays(h) || shell_overlay(h) || class(target) == "Credential Dialog Xaml Host" {
+        return;
+    }
     unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        if !IsWindowEnabled(target).as_bool() {
+            return;
+        }
+        let menu = GetSystemMenu(target, false);
+        if !menu.is_invalid() && GetMenuState(menu, SC_CLOSE, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED).0 != 0 {
+            return;
+        }
+        if window_app_pid(target) == expected_pid {
+            let _ = PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+        }
     }
 }
 pub fn hung(h: isize) -> bool {

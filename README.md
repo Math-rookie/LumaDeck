@@ -1,4 +1,4 @@
-# LumaDeck 0.2.10
+# LumaDeck 0.2.13
 
 Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。两部分的许可和声明分别保留在 Dock 和 Island 目录中。
 
@@ -68,6 +68,8 @@ Codex 日志使用紧凑的记录标识，保留原时间、时区偏移和去�
 ## 窗口与系统托盘
 
 - 全新安装默认采用「上岛下栏」和「悬浮横线」。Dock 显示固定应用和普通窗口，包括已最小化的窗口。悬停预览按各窗口的宽高比调整画面，只保留一圈细边，不另加标题栏。点击设置窗口的缩略图可唤回原来的设置页，最小化时也可用 Dock 图标还原。窗口多到放不下缩略图时，改用可滚动的窗口名称列表。点击多窗口应用默认「预览全部」，也可在「应用与窗口」中选择「循环切换」或「独立图标」。
+- 右键点击 Dock 中运行的应用，选择「关闭窗口」。同一图标下有多个窗口时，可选「关闭所有窗口」，只对打开菜单时该组已有的窗口生效。「独立图标」模式下只关闭对应窗口。
+- 要单独关闭预览中的窗口，把鼠标移到缩略图上，点击右上角的 ×，或用鼠标中键点击预览。窗口较多时，列表中的每一行也支持这两种操作。LumaDeck 发送正常的 Windows 关闭请求。保存提示、取消关闭或最小化到托盘由应用处理。同一窗口中的多个文档标签页会一起交给应用处理。
 - 微信或 QQ 仍在运行并驻留托盘时，若能匹配到已安装的客户端，Dock 会临时补上缺少的图标。该入口随托盘项消失，不改动固定列表。图标颜色不能用于判断登录状态或未读消息。
 
 ### 使用「∧」托盘浮层
@@ -77,6 +79,20 @@ Codex 日志使用紧凑的记录标识，保留原时间、时区偏移和去�
 - **系统托盘**　LumaDeck 通过 Windows UI 自动化访问资源管理器公开的托盘按钮。左键尝试执行默认操作，右键尝试打开应用原生菜单。具体支持情况取决于 Windows 和应用。
 - **后台快捷入口**　Windows 未公开托盘按钮时，程序会将当前用户的托盘记录与正在运行的应用匹配。左键切换到已有窗口或打开匹配的应用，右键显示 LumaDeck 应用菜单。没有可用操作的条目不显示。程序不会直接执行注册表提供的命令。
 - **交换位置与收起**　把一个图标拖到另一个图标上松开，即可交换两者在 LumaDeck 中的位置。Windows 托盘顺序保持不变。点击浮层外、按 Esc 或再点「∧」即可收起。
+
+### AI 专属提醒
+
+Dock 栏设置中的「消息红点与悬浮提醒」同时控制 AI 胶囊。收到状态时显示应用名和「任务完成」「等待确认」或「任务失败」。提醒胶囊右边缘与状态栏对齐。Dock 展开时，胶囊下沿距状态栏上沿 6 DIP，收起时距可用屏幕底边 6 DIP。完成和失败约显示 5 秒，等待确认约 8 秒。真正全屏、专注和检测到原生横幅占位时暂缓，超过 5 分钟的旧提醒会丢弃。相同应用只保留最新状态，3 秒内相同信号会合并。点胶囊可收起，只有能确认唯一对应窗口时才会尝试切过去。Windows 原生通知照常工作。
+
+#### 各客户端的接入方式和限制
+
+- Codex 在本机的任务索引可用时，只读主任务的状态、时间和行号，用主任务标识排除子任务。首次启动不补发旧任务。权限提示使用 PermissionRequest 回调，需由用户在 Codex 的 /hooks 中信任后才生效。不会代替用户批准或拒绝。
+- Antigravity 的 Stop 回调只解析终止原因、后台是否空闲，以及用于排除子任务的标识。主动取消不报错。ask_question 触发等待确认，结束提问后清除。其他类型的权限弹窗未必发出此事件。
+- DeepSeek Harness 使用本地插件，处理主任务结束状态和待处理的审批或提问事件。需要在桌面端安装并启用插件。
+- Gemini 仅适配 Google 的 Windows 桌面客户端。按中英文按钮组合识别运行、审批、新增反馈和任务重试，不提取对话文字。短任务、切换对话、多个窗口或控件改版都可能影响识别。网页版、命令行及普通浏览器不会被当成 Gemini 桌面版。
+- 回调只在 LumaDeck 运行时送达，仅传递固定来源和状态。不读取通知正文，不保存对话、错误详情或任务标识。服务没有明确状态时，仍保留原先的通用闪烁提醒。安装包不会自行修改其他软件的配置。
+
+详见 [本地事件接入](Integrations/README.md)。
 
 ### 右下角消息胶囊
 
@@ -132,7 +148,7 @@ ISCC.exe .\Installer\LumaDeck.iss
 更新客户端只接受此项目正式发布渠道的 Windows x64 版本。发布者使用 PowerShell 7 在原签名电脑、原 Windows 账户下运行下列命令。脚本只生成本地清单，不联网。正式发布时，标签使用 v 加三段版本号，安装包、签名清单和对应源码一同附在同一正式 Release 上。旧客户端仍需手动安装首个支持此功能的版本。
 
 ~~~powershell
-.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.10
+.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.13
 dotnet run --project .\tests\UpdateChecks\UpdateChecks.csproj -c Release -- .\outputs\LumaDeck-Setup.exe
 ~~~
 
@@ -151,6 +167,7 @@ cargo test --release --locked -p smooth-shell --bin lumaguard -- luma_
 Set-Location ..
 dotnet run --project .\Island\tests\UsageChecks\UsageChecks.csproj -c Release
 python .\tests\luma26_check.py .\Installer\payload\LumaDeck.exe
+python .\tests\luma26_check.py .\Installer\payload\LumaDeck.exe --close-only
 ~~~
 
 Rust 定向测试用于检查智能沉浸的窗口分类、工作区恢复条件、三胶囊布局、快捷面板、窗口选项、托盘入口、消息红点和通知隔离配置。UsageChecks 使用合成数据与模拟请求检查用量来源、历史区间、费用估算及缓存隔离。

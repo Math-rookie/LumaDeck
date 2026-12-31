@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod acts;
+mod ai;
+mod ai_codex;
+mod ai_gemini;
 mod app;
 mod ask;
 mod chat;
@@ -47,6 +50,9 @@ pub(crate) fn installed() -> bool {
 fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = ai::command(&args) {
+        std::process::exit(code);
+    }
     if args.len() > 1 {
         std::process::exit(2);
     }

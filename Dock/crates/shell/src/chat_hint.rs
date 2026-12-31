@@ -35,6 +35,7 @@ const PAGE: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Hint {
+    pub ai: Option<crate::ai::Notice>,
     pub wechat: bool,
     pub qq: bool,
     pub windows: [Option<Flash>; PAGE],
@@ -44,9 +45,12 @@ pub struct Hint {
 
 impl Hint {
     pub(crate) fn count(self) -> usize {
-        usize::from(self.wechat) + usize::from(self.qq) + self.windows.iter().flatten().count() + usize::from(self.more > 0)
+        usize::from(self.ai.is_some()) + usize::from(self.wechat) + usize::from(self.qq) + self.windows.iter().flatten().count() + usize::from(self.more > 0)
     }
     pub fn size(self) -> (f32, f32) {
+        if self.ai.is_some() {
+            return (270.0, 40.0);
+        }
         let count = self.count();
         let width = if self.expanded && count == 1 {
             if self.windows[0].is_some() {
@@ -99,6 +103,7 @@ impl Timing {
 
 #[derive(Default)]
 pub struct Controller {
+    pub ai: crate::ai::Inbox,
     timing: Timing,
     offset: usize,
     newest: Option<Flash>,
@@ -185,8 +190,15 @@ impl Controller {
         hint
     }
 
-    pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
-        let pending = self.pending(st);
+    pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, dock_hidden: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
+        let ai = self.ai.next(st, now);
+        let pending = if ai.is_some() {
+            Hint { ai, expanded: true, ..Default::default() }
+        } else if dock_hidden {
+            self.pending(st)
+        } else {
+            Hint::default()
+        };
         if pending.count() == 0 || !eligible {
             self.corner = None;
             return (self.timing.update(pending, false, now), None);
@@ -200,6 +212,12 @@ impl Controller {
             }
         };
         self.corner = Some((monitor, width, check, busy));
+        if ai.is_some() {
+            if !busy {
+                self.ai.visible(now);
+            }
+            return ((!busy).then_some(pending), Some(check));
+        }
         let hint = self.timing.update(pending, !busy, now);
         let next = self.timing.until.filter(|&t| t > now).unwrap_or(check).min(check);
         (hint, Some(next))

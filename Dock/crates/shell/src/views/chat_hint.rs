@@ -105,7 +105,37 @@ fn item(ui: &mut Ui, index: usize, count: usize, expanded: bool, name: &str, ima
     ui.spot(target(ui, index, count), name, 20.0, act);
 }
 
+fn ai_item(ui: &mut Ui, n: crate::ai::Notice) {
+    use crate::ai::Status;
+    let (glyph, tint) = match n.event.status {
+        Status::Completed => ("✓", if ui.c.dark { rgb(0x62e5b7) } else { rgb(0x067756) }),
+        Status::Approval => ("?", if ui.c.dark { rgb(0xffca66) } else { rgb(0x945400) }),
+        Status::Failed => ("!", if ui.c.dark { rgb(0xff8995) } else { rgb(0xb51f35) }),
+        Status::Clear => return,
+    };
+    let a = ui.p.area();
+    let icon = ui.fixed(rect(a.x + 8.0, a.cy() - 12.0, 24.0, 24.0), a);
+    let name = n.event.provider.name();
+    let message = n.event.status.label();
+    let image = n.target.and_then(|w| ui.st.owner.get(&w.hwnd)).and_then(|id| ui.st.app_icon(id)).filter(visible);
+    if let Some(image) = image {
+        ui.p.image_fit(&image, icon, 1.0);
+    } else {
+        ui.p.circle(icon.cx(), icon.cy(), 11.0, tint);
+        ui.center(glyph, icon, 15.0, 700, if ui.c.dark { rgb(0x152330) } else { Color::WHITE });
+    }
+    let title = ui.fixed(rect(a.x + 40.0, a.y, a.w - 122.0, a.h), a);
+    let state = ui.fixed(rect(a.right() - 76.0, a.cy() - 12.0, 66.0, 24.0), a);
+    ui.text(name, title, 14.0, 600, ui.c.text);
+    ui.p.fill(state, 12.0, tint.alpha(0.12));
+    ui.center(message, state, 13.0, 600, tint);
+    ui.spot(a, &format!("{name} · {message}"), 20.0, Act::OpenAi(n));
+}
 pub fn draw(ui: &mut Ui, hint: Hint) {
+    if let Some(n) = hint.ai {
+        return ai_item(ui, n);
+    }
+
     let count = hint.count();
     let mut index = 0;
     let wechat = if hint.wechat { picture(ui.st, "wechat") } else { None };
@@ -137,6 +167,28 @@ mod tests {
     use super::*;
     use crate::chat_hint::Flash;
     use crate::ui::tests::{screen, state, Easel};
+
+    #[test]
+    fn luma_ai_all_clients_render_only_source_and_state() {
+        let mut st = state();
+        let easel = Easel::new();
+        for provider in 0..4 {
+            for status in 0..3 {
+                let event = crate::ai::Event::decode(provider, status).unwrap();
+                let n = crate::ai::Notice { event, target: None, serial: 1 };
+                let hint = Hint { ai: Some(n), expanded: true, ..Default::default() };
+                for rtl in [false, true] {
+                    st.rtl = rtl;
+                    let out = easel.draw(&st, screen(1080.0), hint.size(), |ui| draw(ui, hint));
+                    assert_eq!(out.spots.len(), 1);
+                    let spot = &out.spots[0];
+                    assert_eq!(spot.label, format!("{} · {}", event.provider.name(), event.status.label()));
+                    assert!(matches!(spot.act,Act::OpenAi(v) if v==n));
+                    assert!(spot.tip.is_none() && spot.detail.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn luma_chat_hint_reuses_the_correct_app_icon_and_skips_empty_frames() {
@@ -235,7 +287,7 @@ mod tests {
         let mut st = state();
         let easel = Easel::new();
         let flashes = [11, 12, 13, 14].map(|hwnd| Flash { hwnd, pid: 71 });
-        let hint = Hint { wechat: true, qq: true, windows: flashes.map(Some), more: 3, expanded: false };
+        let hint = Hint { ai: None, wechat: true, qq: true, windows: flashes.map(Some), more: 3, expanded: false };
         assert_eq!(hint.size(), (262.0, 40.0));
         for rtl in [false, true] {
             st.rtl = rtl;

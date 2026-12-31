@@ -10,7 +10,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
-use smooth_core::color::Color;
+use smooth_core::color::{rgb, Color};
 use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop};
 use smooth_core::layout::Seat;
 use smooth_core::{rect, Rect};
@@ -214,6 +214,60 @@ fn ask_again(tries: &mut u8, lost: bool) -> bool {
     lost && *tries <= STRIP_TRIES
 }
 
+// DWM puts live thumbnails above the entire glass tree on the display HWND.
+// Paint the one hovered button on the existing input HWND above it. Its region
+// and hit testing stay exactly the same, including the gaps between capsules.
+struct PreviewClose {
+    _target: DesktopWindowTarget,
+    layer: Layer,
+    painted: Option<(f32, f32, f32, bool)>,
+    at: Option<Rect>,
+}
+
+impl PreviewClose {
+    fn new(gfx: &Rc<Gfx>, input: isize) -> Result<Self> {
+        let layer = gfx.layer()?;
+        layer.visual.SetIsVisible(false)?;
+        let target = unsafe { gfx.compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(input), true)? };
+        target.SetRoot(&layer.visual)?;
+        Ok(Self { _target: target, layer, painted: None, at: None })
+    }
+    fn hide(&mut self) -> Result<()> {
+        if self.at.is_some() {
+            self.layer.visual.SetIsVisible(false)?;
+            self.at = None;
+        }
+        Ok(())
+    }
+    fn show(&mut self, r: Rect, scale: f32, hot: bool) -> Result<()> {
+        let key = (r.w, r.h, scale, hot);
+        if self.painted != Some(key) || self.layer.stale() {
+            let (w, h) = (r.w / scale, r.h / scale);
+            self.layer.paint(w, h, scale, |p| {
+                let (x, y) = (w / 2.0, h / 2.0);
+                let radius = x.min(y) - 1.0;
+                let fill = if hot { rgb(0xdb3344) } else { rgb(0x17191f).alpha(0.80) };
+                p.circle(x, y, radius, fill);
+                p.arc(x, y, radius - 0.4, 0.8, 0.0, 1.0, Color::WHITE.alpha(0.19));
+                p.icon(crate::ui::g::CLOSE, rect(0.0, 0.0, w, h), 10.5, Color::WHITE);
+            })?;
+            self.painted = Some(key);
+        }
+        if self.at != Some(r) {
+            self.layer.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+            self.layer.visual.SetIsVisible(true)?;
+            self.at = Some(r);
+        }
+        Ok(())
+    }
+}
+
+// Both the surface and the input bounds are local to this monitor. Scale
+// the spot just once, exactly like the thumbnail, before subtracting pixels.
+fn preview_close_rect(spot: Rect, panel: Rect, scale: f32, bounds: (i32, i32, i32, i32)) -> Rect {
+    px(spot.offset(panel.x, panel.y), scale).offset(-bounds.0 as f32, -bounds.1 as f32)
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -244,6 +298,7 @@ pub struct Overlay {
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
+    preview_close: Option<PreviewClose>,
     thumbs_at: Option<Instant>,
     thumbs_for: Vec<(isize, Rect)>,
     strip_tries: u8,
@@ -336,6 +391,7 @@ impl Overlay {
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
+            preview_close: None,
             thumbs_at: None,
             thumbs_for: vec![],
             strip_tries: 0,
@@ -563,13 +619,7 @@ impl Overlay {
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
-        let chat = shown.chat_hint.filter(|_| card.is_none() && self.m.primary && !self.kept_off && matches!(self.side, Side::Panel | Side::Pill));
-        let card = card.or_else(|| {
-            chat.map(|hint| {
-                let (w, h) = hint.size();
-                Panel { what: What::ChatHint(hint), monitor: self.m.id, from: rect(self.ctx.w - w - 10.0, self.ctx.h - h - 10.0, w, h) }
-            })
-        });
+        let chat = shown.chat_hint.filter(|hint| card.is_none() && self.m.primary && !self.kept_off && (hint.ai.is_some() || matches!(self.side, Side::Panel | Side::Pill)));
         // On a screen where its island is left out, a panel floats.
         let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
         let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
@@ -611,6 +661,15 @@ impl Overlay {
                 *r = r.offset(x, y);
             }
         }
+        // Use this frame's final status rectangle, including any user-set
+        // bottom margin. Hidden islands still supply their horizontal anchor.
+        let card = card.or_else(|| {
+            chat.map(|hint| {
+                let status = places.iter().find(|p| p.0 == Island::Status).map(|p| p.1);
+                let from = layout::reminder(self.ctx, status, self.side.shows(Island::Status), hint.size());
+                Panel { what: What::ChatHint(hint), monitor: self.m.id, from }
+            })
+        });
         // The point of a place that is closest to the edge.
         let grow = edge.anchor();
         let foot = |r: Rect| (r.x + r.w * grow.0, r.y + r.h * grow.1);
@@ -1031,7 +1090,7 @@ impl Overlay {
         }
         // Only painted surfaces can intercept input. Never join top and bottom into a strip.
         for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
-            if matches!(s.what, What::ChatHint(_)) && (self.kept_off || !matches!(self.side, Side::Panel | Side::Pill)) {
+            if matches!(s.what, What::ChatHint(hint) if self.kept_off || (hint.ai.is_none() && !matches!(self.side, Side::Panel | Side::Pill))) {
                 continue;
             }
             let r = px(s.rect, k);
@@ -1045,6 +1104,33 @@ impl Overlay {
             }
             win::region(self.input, (bounds.0, bounds.1), &v);
             self.region = v;
+        }
+        self.sync_preview_close(st);
+    }
+
+    fn sync_preview_close(&mut self, st: &State) {
+        let preview = self.pop.as_mut().filter(|s| matches!(s.what, What::Windows(_)));
+        let spot = preview.as_ref().and_then(|s| {
+            let close = s.page.out.spots.iter().find(|spot| matches!(spot.act, Act::CloseWindow(_)))?;
+            Some(preview_close_rect(close.r, s.rect, self.scale, self.input_bounds))
+        });
+        let Some(r) = spot.filter(|_| self.menu.is_none() && !self.kept_off && self.side != Side::Gone) else {
+            if let Some(badge) = &mut self.preview_close {
+                let _ = badge.hide();
+            }
+            return;
+        };
+        if self.preview_close.is_none() {
+            self.preview_close = PreviewClose::new(&self.gfx, self.input).ok();
+        }
+        if !self.preview_close.as_mut().is_some_and(|badge| badge.show(r, self.scale, st.preview_close_hot).is_ok()) {
+            // Never offer an invisible close target if the graphics device failed.
+            if let Some(badge) = &mut self.preview_close {
+                let _ = badge.hide();
+            }
+            if let Some(s) = preview {
+                s.page.out.spots.retain(|spot| !matches!(spot.act, Act::CloseWindow(_)));
+            }
         }
     }
 
@@ -1495,6 +1581,7 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.thumbs.clear();
+        self.preview_close = None;
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);
@@ -1542,6 +1629,14 @@ fn pixels(r: Rect, scale: f32, (x, y): (i32, i32)) -> Option<[i16; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn luma_preview_close_tracks_the_input_window_at_each_scale() {
+        let button = rect(180.0, 4.0, 24.0, 24.0);
+        let panel = rect(200.0, 420.0, 208.0, 136.0);
+        assert_eq!(preview_close_rect(button, panel, 1.0, (200, 420, 220, 240)), rect(180.0, 4.0, 24.0, 24.0));
+        assert_eq!(preview_close_rect(button, panel, 1.25, (120, 525, 500, 300)), rect(355.0, 5.0, 30.0, 30.0));
+        assert_eq!(preview_close_rect(button, panel, 2.0, (0, 0, 3120, 1952)), rect(760.0, 848.0, 48.0, 48.0));
+    }
     #[test]
     fn luma_dock_keeps_its_axis_during_reveal_and_withdrawal() {
         let apps = Seat { at: 544.0, len: 472.0, ..Default::default() };

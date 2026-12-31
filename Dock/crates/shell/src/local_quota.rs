@@ -145,12 +145,12 @@ fn codex(now: i64) -> Option<(u8, u8)> {
     candidates.into_iter().take(FILES).filter_map(|(_, path)| tail(&path, now)).max_by_key(|s| s.0).map(|s| s.1)
 }
 
-fn plain(meta: &Metadata) -> bool {
+pub(super) fn plain(meta: &Metadata) -> bool {
     meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0) == 0
 }
 
 /// Skip UNC, mapped network drives, junctions and cloud placeholders.
-fn local_dir(path: &Path) -> bool {
+pub(super) fn local_dir(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(p)) = parts.next() else { return false };
     let Prefix::Disk(drive) = p.kind() else { return false };

@@ -1,0 +1,3 @@
+- insert:
+    - id: lumadeck-ai-reminders
+      name: dsh-plugin-lumadeck

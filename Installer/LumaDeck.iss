@@ -1,4 +1,4 @@
-﻿#define MyVersion "0.2.10"
+﻿#define MyVersion "0.2.13"
 
 [Setup]
 AppId=LumaDeck
@@ -61,6 +61,10 @@ Source: "payload\Island\zh-Hans\*.resources.dll"; DestDir: "{app}\Island\zh-Hans
 Source: "payload\Island\zh-Hant\*.resources.dll"; DestDir: "{app}\Island\zh-Hant"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "payload\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+Source: "..\Integrations\DeepSeekHarness\index.js"; DestDir: "{app}\Integrations\DeepSeekHarness"; Flags: ignoreversion
+Source: "..\Integrations\DeepSeekHarness\package.json"; DestDir: "{app}\Integrations\DeepSeekHarness"; Flags: ignoreversion
+Source: "..\Integrations\DeepSeekHarness\cordis.patch.yml"; DestDir: "{app}\Integrations\DeepSeekHarness"; Flags: ignoreversion
 
 [Icons]
 ; In-app upgrades leave existing shortcuts as the user configured them.

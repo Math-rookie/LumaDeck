@@ -1,5 +1,6 @@
-"""Validate LumaDeck 0.2.10 on a randomly named inactive Win32 desktop.
-No desktop switch, real user input, clipboard access or screenshots."""
+"""Validate LumaDeck 0.2.13 on a randomly named inactive Win32 desktop.
+No desktop switch, real user input, clipboard access or screenshots.
+Pass --close-only after the exe path to run the window-close checks separately."""
 from ctypes import *
 from ctypes.wintypes import *
 from pathlib import Path
@@ -187,7 +188,7 @@ class Shape:
         finally:
             freergn(clip)
 
-    def click(self,x,y,right=False):
+    def click(self,x,y,right=False,*,middle=False):
         if rect(self.w)[:2]!=(self.x,self.y):
             raise RuntimeError('input moved while targeting')
         x,y=x-self.x,y-self.y
@@ -197,8 +198,10 @@ class Shape:
         finally:
             freergn(clip)
         lp=(x&65535)|((y&65535)<<16)
-        post(self.w,0x204 if right else 0x201,2 if right else 1,lp)
-        post(self.w,0x205 if right else 0x202,0,lp)
+        assert not (right and middle)
+        msg,button=(0x207,0x10) if middle else (0x204,2) if right else (0x201,1)
+        post(self.w,msg,button,lp)
+        post(self.w,msg+1,0,lp)
 
     def layout(self,mode):
         if self.center or any(not 15*self.k<b-y<100*self.k for x,y,r,b in self.bands):
@@ -496,8 +499,208 @@ def hover(s,x,y,leave=False):
     if leave:
         post(s.w,0x02A3,0,0)
 
+@contextmanager
+def private_documents(count,unsaved=False):
+    """Real top-level windows, all on one isolated worker. Only the fixture can approve a close."""
+    cls='TestDocuments'+secrets.token_hex(12)
+    default=api(user,'DefWindowProcW',c_ssize_t,HWND,UINT,WPARAM,LPARAM)
+    question=api(user,'MessageBoxW',c_int,HWND,LPCWSTR,LPCWSTR,UINT)
+    owner=api(user,'GetWindow',HWND,HWND,UINT)
+    iconic=api(user,'IsIconic',BOOL,HWND)
+    documents,requests,cancels,failures=[],[],[],[]
+    ready,stop=threading.Event(),threading.Event()
+    instance=module(None)
+
+    @WINFUNCTYPE(c_ssize_t,HWND,UINT,WPARAM,LPARAM)
+    def proc(w,msg,wp,lp):
+        if msg==0x10 and w in documents:  # WM_CLOSE
+            requests.append((w,bool(iconic(w))))
+            if unsaved and not cancels:
+                # A real modal prompt rejects the request. The fixture then simulates saving.
+                choice=question(w,'Save changes before closing?',cls,3)  # MB_YESNOCANCEL
+                if choice!=2:
+                    failures.append(AssertionError(('expected IDCANCEL',choice)))
+                cancels.append(w)
+                return 0
+        return default(w,msg,wp,lp)
+
+    def work():
+        registered=False
+        try:
+            if not set_thread_desktop(desk):
+                raise WinError(get_last_error())
+            assert_private_thread()
+            wc=WindowClass()
+            wc.proc=cast(proc,c_void_p).value
+            wc.instance,wc.name=instance,cls
+            if not register_class(byref(wc)):
+                raise WinError(get_last_error())
+            registered=True
+            for i in range(count):
+                w=new_window(0x40000,cls,'Test document '+str(i),0x00CF0000,
+                             36+16*i,36+16*i,800,500,None,None,instance,None)
+                assert own_fixture(w)
+                documents.append(w)
+                show_window(w,0)
+                show_window(w,7)  # SW_SHOWMINNOACTIVE
+                assert iconic(w) and isvisible(w)
+            ready.set()
+            buf=create_string_buffer(sizeof(MSG)+sizeof(DWORD))
+            message=cast(buf,POINTER(MSG))
+            while not stop.wait(.008):
+                while peek_message(message,None,0,0,1):
+                    dispatch(message)
+        except BaseException as error:
+            failures.append(error)
+        finally:
+            ready.set()
+            for w in documents:
+                if own_fixture(w):
+                    destroy_window(w)
+            if registered and not unregister_class(cls,instance):
+                failures.append(WinError(get_last_error()))
+
+    thread=threading.Thread(target=work,daemon=True)
+    def windows(dialog=False):
+        result=[]
+        @EnumProc
+        def visit(w,_):
+            p=DWORD()
+            if getpid(w,byref(p))!=thread.native_id or p.value!=os.getpid() or not isvisible(w):
+                return True
+            kind=create_unicode_buffer(128)
+            getclass(w,kind,len(kind))
+            if dialog:
+                if kind.value=='#32770' and owner(w,4) in documents:
+                    result.append(w)
+            elif w in documents and kind.value==cls:
+                result.append(w)
+            return True
+        assert enum(desk,visit,0)
+        return result
+    def cancel():
+        dialogs=windows(True)
+        if not dialogs:
+            return False
+        assert len(dialogs)==1
+        # Send only to the modal dialog owned by the private fixture's thread.
+        assert send(dialogs[0],0x111,2,0)  # WM_COMMAND, IDCANCEL
+        return True
+    thread.start()
+    try:
+        assert ready.wait(6)
+        if failures: raise failures[0]
+        assert set(windows())==set(documents) and len(documents)==count
+        yield windows,requests,cancel,cancels
+    finally:
+        stop.set()
+        for _ in range(30):
+            thread.join(.1)
+            if not thread.is_alive(): break
+            cancel()
+        assert not thread.is_alive(),'document worker did not stop'
+        if failures: raise failures[0]
+
+def check_close_windows(s,regions):
+    def until(label,fn):
+        due=time.monotonic()+7
+        while time.monotonic()<due:
+            if fn():
+                log('OK',label)
+                return
+            time.sleep(.05)
+        raise RuntimeError('timed out waiting for '+label)
+    def width(z):
+        left,right=regions(z)[0][1]
+        return right-left
+    def last(z):
+        spans,y=regions(z)
+        return spans[1][1]-round(26*z.k),y
+    def dock_at(label,baseline,extra):
+        return observe(label,lambda z:z.layout('dock') and abs(width(z)-baseline-extra*42*z.k)<2,8)
+    def menu_close(z,many):
+        z.click(*last(z),right=True)
+        # 7 DIP padding, two separators, four actions plus All Windows for groups.
+        height=14+2*9+34*(5 if many else 4)
+        panel=observe('group close menu' if many else 'single close menu',
+                      lambda p:len(p.bands)==2 and abs((p.bands[0][3]-p.bands[0][1])/p.k-height)<3,6)
+        l,t,r,b=panel.bands[0]
+        panel.click((l+r)//2,b-round(24*panel.k))
+    def leave():
+        hover(inspect(),0,0,True)
+    def settings():
+        visible=[]
+        for pid,w,_ in island_frames():
+            title=create_unicode_buffer(128)
+            gettext(w,title,len(title))
+            if title.value=='LumaDeck 设置': visible.append((pid,w))
+        return visible
+    # An unrelated live app supplies a control HWND. The test copy has no guard.
+    choose(s,'immersion')
+    s=observe('pause fixture immersion before window tests',
+              lambda z:z.layout('dock') and (cfg.parent/'immersion-status.txt').read_text('utf8').strip()=='paused')
+    assert run('')==0
+    s=dock_at('unrelated settings window',width(s),1)
+    guard=settings()
+    assert len(guard)==1
+    base=width(s)
+
+    with private_documents(1,unsaved=True) as (windows,requests,cancel,cancels):
+        w=windows()[0]
+        menu_close(dock_at('one minimized document',base,1),False)
+        until('unsaved document received its normal save prompt',cancel)
+        until('cancel preserves the same document',lambda:cancels==[w] and windows()==[w])
+        assert requests==[(w,True)],requests
+        leave()
+        menu_close(dock_at('same document still listed after cancel',base,1),False)
+        until('single close accepted after simulated save',lambda:not windows())
+        assert [x[0] for x in requests]==[w,w] and settings()==guard
+    leave()
+    dock_at('only guard remains',base,0)
+
+    for middle in (False,True):
+        with private_documents(2) as (windows,requests,_,_):
+            z=dock_at('two documents grouped under one new icon',base,1)
+            hover(z,*last(z))
+            panel=observe('two preview cards',
+                          lambda p:len(p.bands)==2 and (p.bands[0][2]-p.bands[0][0])>320*p.k,6)
+            l,t,r,b=panel.bands[0]
+            first,second=windows()  # EnumDesktopWindows and the card list both use front-to-back order.
+            target=first if middle else second
+            other=second if middle else first
+            x,y=((3*l+r)//4 if middle else (l+3*r)//4),(t+b)//2
+            hover(panel,x,y)
+            if not middle:
+                x,y=r-round(16*panel.k),t+round(16*panel.k)
+                hover(panel,x,y)
+                panel=observe('hover close button preserves preview bounds',
+                              lambda p:len(p.bands)==2 and p.bands[0]==(l,t,r,b),4,stable=.22)
+            panel.click(x,y,middle=middle)
+            until(('middle click' if middle else 'hover close')+' closes only the intended card',
+                  lambda:windows()==[other])
+            assert requests==[(target,True)] and settings()==guard,requests
+            leave()
+        dock_at('preview group removed',base,0)
+
+    with private_documents(2) as (windows,requests,_,_):
+        expected=set(windows())
+        menu_close(dock_at('two minimized documents for close all',base,1),True)
+        until('close all sends a normal close to each document',lambda:not windows())
+        assert len(requests)==2 and set(requests)=={(w,True) for w in expected},requests
+        assert settings()==guard
+    leave()
+    dock_at('unrelated settings window survived all close actions',base,0)
+    assert run('--quit')==0
+    stopped()
+    until('private island stopped',lambda:not islands())
+    assert not (cfg.parent/'Island/crash.log').exists()
+    log('PASS: single close, cancellation in a real modal prompt, preview X and middle close, group close, unrelated window intact')
+
 def check_immersion(s):
     dock_bottom=s.bands[-1][3]
+    # Keep the actual status edge as a reference after the Dock withdraws.
+    _,status_right,_=capsules(s)
+    hint_gap=6
     def phase(expected):
         try:
             return (cfg.parent/'immersion-status.txt').read_text('utf8').strip()==expected
@@ -622,9 +825,10 @@ def check_immersion(s):
             return None
         if (left,top)!=(0,dock_bottom-2) or not screen<=right<=screen+1 or not dock_bottom<=bottom<=dock_bottom+1:
             return None
-        if max(abs(screen-r-10*z.k),abs(dock_bottom-b-10*z.k),abs(b-y-40*z.k))>1:
+        # Allow a single physical pixel for rounding at fractional DPI.
+        if max(abs(status_right-r),abs(dock_bottom-b-hint_gap*z.k),abs(b-y-40*z.k))>1:
             return None
-        return next((width for width in (144,40,77,200,114) if abs(r-x-width*z.k)<=1),None)
+        return next((width for width in (144,40,77,200,114,270) if abs(r-x-width*z.k)<=1),None)
     def hint(label,widths,limit=6,*,direct=False):
         def matches(v):
             width=hint_size(v)
@@ -635,6 +839,7 @@ def check_immersion(s):
         x,y,r,b=z.bands[0]
         log('Chat hint geometry',label,'DIP',round((r-x)/z.k,2),round((b-y)/z.k,2),
             'right/bottom DIP',round((getsys(0)-r)/z.k,2),round((dock_bottom-b)/z.k,2),
+            'status right delta px',r-status_right,
             'full-width 2 px edge retained')
         return z
     def click_chat(z,app):
@@ -669,10 +874,47 @@ def check_immersion(s):
     def dock_without_hint(label):
         v=observe('Chat no redundant hint '+label,dock,7,stable=.6)
         aligned(v,label)
-        # A 10 DIP offset hint overlapping the visible status capsule
-        # must not add extra rows above the normal 40 DIP Dock.
+        # Ordinary chat hints must not overlap or extend the visible Dock.
         assert abs(v.bands[-1][3]-v.bands[-1][1]-40*v.k)<=1
         assert not receipt.exists()
+    def ai(provider,state):
+        require_fixture()
+        code=run('--ai-event '+provider+' '+state)
+        assert code==0,(provider,state,code)
+    def ai_above_dock():
+        ai('deepseek','completed')
+        z=observe('AI above visible Dock',lambda v:len(v.bands)==2 and
+                  abs(v.bands[0][2]-v.bands[0][0]-270*v.k)<=1 and v.bands[0][3]<v.bands[1][1],6)
+        _,y,r,b=z.bands[0]
+        _,right,_=capsules(z)
+        # capsule_regions confirms all three bottom islands share this top.
+        dy=z.bands[1][1]-b
+        log('AI above status','Dock margin DIP',gap,'vertical gap DIP',round(dy/z.k,2),'status right delta px',r-right)
+        assert abs(dock_bottom-z.bands[1][3]-gap*z.k)<=1,('Dock shifted during reminder',z.bands)
+        assert max(abs(r-right),abs(dy-hint_gap*z.k),abs(b-y-40*z.k))<=1,('AI reminder bounds',z.bands,z.k)
+        ai('deepseek','clear')
+    def ai_hidden():
+        assert fixture('focus-start')==handle
+        assert run('--ai-event example completed')==2
+        assert run('--ai-event codex invalid')==2
+        chat('native-on')
+        ai('codex','approval')
+        wait_edge('AI defers to a native banner')
+        chat('native-off')
+        z=hint('AI pending after native banner',(270,))
+        x,t,r,b=z.bands[0]
+        z.click((x+r)//2,(t+b)//2)
+        wait_edge('AI click without a target dismisses only that notice')
+        ai('codex','approval')
+        wait_edge('AI repeated approval stays dismissed within the dedup window')
+        ai('codex','clear')
+        for provider in ('codex','antigravity','deepseek','gemini'):
+            for state in ('approval','failed','completed'):
+                ai(provider,state)
+                hint('AI '+provider+' '+state,(270,))
+                ai(provider,'clear')
+                wait_edge('AI clear '+provider+' '+state)
+        assert fixture('focus-stop')==handle
     def chat_while_hidden():
         assert fixture('focus-start')==handle
         started=chat('wechat')
@@ -727,6 +969,7 @@ def check_immersion(s):
         s=observe('normal window keeps all three capsules',lambda z:phase('active') and dock(z))
         aligned(s,'normal')
         assert fixture('focus-start')==handle
+        ai_above_dock()
         chat('clear')
         chat('wechat')
         dock_without_hint('normal Dock')
@@ -734,9 +977,14 @@ def check_immersion(s):
         assert fixture('focus-stop')==handle
         assert fixture('maximized')==handle
         wait_edge('maximized with default flush margins: full-width 2 px edge only')
+        ai_hidden()
         chat_while_hidden()
         set_gap(0,3)
-        strip=wait_edge('maximized with 3 DIP margins: full-width 2 px edge only')
+        wait_edge('maximized with 3 DIP margins: full-width 2 px edge only')
+        chat('wechat')
+        hint('hidden Dock margin must not move the reminder',(144,40))
+        chat('clear')
+        strip=wait_edge('3 DIP margin after clearing reminder')
         rail,_=recall(strip)
         hover(strip,*rail)
         time.sleep(.025)
@@ -762,6 +1010,8 @@ def check_immersion(s):
         assert fixture('normal')==handle
         s=observe('restore from maximized returns all three capsules',dock)
         aligned(s,'restored from maximized')
+        ai_above_dock()
+        s=observe('AI cleared with 3 DIP margin',dock)
         choose(s,'immersion')
         s=observe('disable smart immersion from Dock menu',lambda z:phase('paused') and dock(z))
         away()
@@ -804,9 +1054,12 @@ def check_immersion(s):
         wait_edge('Chat fullscreen pending click leaves only edge')
         assert fixture('fullscreen')==handle
         observe('fullscreen again: no Rust input and original WPF hidden',blocked,12,hidden=True,stable=.6)
+        ai('antigravity','failed')
         flash()
-        observe('Taskbar flash stays silent in fullscreen',still_blocked,8,hidden=True,stable=.8)
+        observe('AI and taskbar flash stay silent in fullscreen',still_blocked,8,hidden=True,stable=.8)
         assert fixture('maximized')==handle
+        hint('AI returns after fullscreen',(270,),8)
+        ai('antigravity','clear')
         task=hint('flashing task returns after fullscreen',(200,40),8)
         click_chat(task,'flash')
         wait_edge('Taskbar reminder clicked after fullscreen')
@@ -907,6 +1160,22 @@ try:
         status,right=spans[2]
         return status,right,yy
     capsule_regions(s,'split','Split with WPF')
+    # Both the focused reminder run and the full run change the Dock margin.
+    ic=folder/'LumaDeck.data/Island/settings.json'
+    import json
+    def pos(gap):
+        try:
+            state=json.loads(ic.read_text('utf-8-sig'))
+            return state['LineTop']==state['CapsuleTop']==gap
+        except (OSError, KeyError, json.JSONDecodeError):
+            return False
+    if '--ai-only' in sys.argv[2:]:
+        check_immersion(s)
+        log('PASS: AI reminders, private desktop and immersion')
+        sys.exit(0)
+    if '--close-only' in sys.argv[2:]:
+        check_close_windows(s,capsule_regions)
+        sys.exit(0)
     assert conf['general']['launcher_at_edge'] is False
     assert conf['search']['pinned'] and not conf['search']['all_apps']
     def launcher(z,mode='split',at_edge=False):
@@ -1021,14 +1290,6 @@ try:
     month.click(*calendar_point(month))
     s=observe('close calendar from date',lambda z:z.layout('dock') and len(islands())==1,5)
 
-    ic=folder/'LumaDeck.data/Island/settings.json'
-    import json
-    def pos(gap):
-        try:
-            state=json.loads(ic.read_text('utf-8-sig'))
-            return state['LineTop']==state['CapsuleTop']==gap
-        except (OSError, KeyError, json.JSONDecodeError):
-            return False
     s=check_immersion(s)
 
     st=json.loads(ic.read_text('utf-8-sig'))
@@ -1291,8 +1552,8 @@ try:
     stopped()
     time.sleep(1)
     assert not islands() and not (ic.parent/'crash.log').exists()
-    log('PASS: footer-free round launcher, search inside launcher, Home from both Dock menus and merged left readout, shared network/speaker/battery quick settings including seams, Bluetooth and sound output navigation and dismissal, right-click settings, calendar and tray open & close, native notifications preserved by config, margins, layouts, history, opt out, exit, normal and maximized windows, three aligned capsules in Split with and without WPF, Dock and Merged, attached group centered, detached apps centered, 450 ms long press and drag in both directions with apps fixed until release, 24 DIP recenter on release, left snap persisted after restart, restored snap beside apps, unchanged status and both gaps pass through, full-width 2 px edge only with drawing surface hidden, quarter and center edge hover recall, immersive toggle, fullscreen Rust input suppression and same WPF window hide and restore, isolated taskbar flashes and mixed chat 200/144/40/77 DIP hints and 2 px edge, distinct WeChat and QQ clicks, native notification yield, hidden in fullscreen and on visible Dock, private focus preserved')
-except BaseException:
+    log('PASS: AI event allowlist, all 12 AI reminders, fullscreen deferral and visible Dock, footer-free round launcher, search inside launcher, Home from both Dock menus and merged left readout, shared network/speaker/battery quick settings including seams, Bluetooth and sound output navigation and dismissal, right-click settings, calendar and tray open & close, native notifications preserved by config, margins, layouts, history, opt out, exit, normal and maximized windows, three aligned capsules in Split with and without WPF, Dock and Merged, attached group centered, detached apps centered, 450 ms long press and drag in both directions with apps fixed until release, 24 DIP recenter on release, left snap persisted after restart, restored snap beside apps, unchanged status and both gaps pass through, full-width 2 px edge only with drawing surface hidden, quarter and center edge hover recall, immersive toggle, fullscreen Rust input suppression and same WPF window hide and restore, isolated taskbar flashes and mixed chat 200/144/40/77 DIP hints and 2 px edge, distinct WeChat and QQ clicks, native notification yield, hidden in fullscreen and on visible Dock, private focus preserved')
+except Exception:
     log('Failure',shown(), 'WPF',islands(),'mode',config_mode())
     last=inspect()
     if last: log('Bands',last.bands)

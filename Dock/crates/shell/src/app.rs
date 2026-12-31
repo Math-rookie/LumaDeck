@@ -639,6 +639,16 @@ impl App {
             a.st.smart_requested = true;
             a.after(Tick::Immersion, 0);
         }
+        if a.st.installed && !a.immersion.fixture {
+            use crate::ai::{self, Event, Provider};
+            ai::enable(a.st.cfg.bar.badges);
+            crate::ai_codex::watch(|status| {
+                win::send_ai(Event { provider: Provider::Codex, status });
+            });
+            crate::ai_gemini::watch(|status| {
+                win::send_ai(Event { provider: Provider::Gemini, status });
+            });
+        }
         tray::start_accessible(a.link.post(Msg::Tray));
         wins::watch(a.link.post(Msg::Windows));
         wins::watch_xbox(a.link.post(Msg::Xbox));
@@ -850,6 +860,7 @@ impl App {
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
         self.media_keys();
+        crate::ai::enable(self.st.cfg.bar.badges && !self.immersion.fixture && self.st.installed);
         // A hidden status island stops sampling sound and network only.
         if !self.st.cfg.bar.badges {
             self.cancel(Tick::ChatSignals);
@@ -1329,6 +1340,12 @@ impl App {
             Ev::Ending => {
                 self.screen_time();
                 self.save_now();
+            }
+            Ev::Ai(event) => {
+                if self.chat_hint.ai.receive(event, &self.st, Instant::now()) {
+                    self.dirty |= topic::TRAY;
+                    self.aside();
+                }
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Immerse) => {
@@ -2763,13 +2780,10 @@ impl App {
             };
             let mut side = side;
             if s.m.primary {
+                let dock_hidden = self.st.smart_dock && away && side != Side::Here && self.st.cfg.general.fusion != smooth_core::config::FusionLayout::Top;
                 let eligible = self.visible
-                    && self.st.smart_dock
-                    && away
                     && !full
                     && !self.game
-                    && side != Side::Here
-                    && self.st.cfg.general.fusion != smooth_core::config::FusionLayout::Top
                     && panel.is_none()
                     && !menu
                     && !cargo
@@ -2777,7 +2791,7 @@ impl App {
                     && s.card(&self.st).is_none()
                     && !self.st.cfg.alerts.do_not_disturb
                     && !self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none());
-                let (hint, next) = self.chat_hint.update(&self.st, id, eligible, Instant::now());
+                let (hint, next) = self.chat_hint.update(&self.st, id, eligible, dock_hidden, Instant::now());
                 if self.shown.chat_hint != hint {
                     self.shown.chat_hint = hint;
                     self.dirty |= topic::TRAY;
@@ -3086,6 +3100,10 @@ impl App {
         self.cover();
         match p.what {
             What::Switcher => self.clear_switch(),
+            What::Windows(_) => {
+                self.st.pointed = None;
+                self.st.preview_close_hot = false;
+            }
             What::Start => self.theirs.closed(),
             _ => {}
         }
@@ -3670,6 +3688,7 @@ impl App {
         }
         if was.bar.badges != now.bar.badges {
             if !now.bar.badges {
+                self.chat_hint.ai = Default::default();
                 self.st.attention.clear();
                 self.st.blinking.clear();
             }

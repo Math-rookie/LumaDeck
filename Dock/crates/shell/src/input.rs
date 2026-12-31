@@ -28,19 +28,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 pub enum PressTarget {
     App(String),
     One(String, isize),
-    Window(isize),
+    Window(isize, Option<u32>),
     Flash(crate::chat_hint::Flash),
-    Close(isize),
+    Ai(crate::ai::Notice),
+    Close(isize, Option<u32>),
+    CloseGroup(Vec<(isize, u32)>),
     Label(String),
 }
 
-fn press_target(act: &Act, label: &str) -> PressTarget {
+fn press_target(act: &Act, label: &str, windows: &[wins::Win]) -> PressTarget {
+    let pid = |h| windows.iter().find(|w| w.hwnd == h).map(|w| w.pid);
     match act {
         Act::App(id) => PressTarget::App(id.clone()),
         Act::One(id, hwnd) => PressTarget::One(id.clone(), *hwnd),
-        Act::Window(hwnd) => PressTarget::Window(*hwnd),
+        Act::Window(hwnd) => PressTarget::Window(*hwnd, pid(*hwnd)),
         Act::OpenFlash(flash) => PressTarget::Flash(*flash),
-        Act::CloseWindow(hwnd) => PressTarget::Close(*hwnd),
+        Act::OpenAi(n) => PressTarget::Ai(*n),
+        Act::CloseWindow(hwnd) => PressTarget::Close(*hwnd, pid(*hwnd)),
+        Act::CloseGroup(targets) => PressTarget::CloseGroup(targets.clone()),
         _ => PressTarget::Label(label.into()),
     }
 }
@@ -407,6 +412,17 @@ impl App {
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
+        if matches!(self.panel(), Some(What::Windows(_))) {
+            // The corner button and its card share one hover target.
+            let preview = spot.as_ref().filter(|_| matches!(hit, Some((_, Slot::Pop, _))));
+            let over = preview.and_then(|s| window_of(&s.act));
+            let hot = preview.is_some_and(|s| matches!(s.act, Act::CloseWindow(_)));
+            if (self.st.pointed, self.st.preview_close_hot) != (over, hot) {
+                self.st.pointed = over;
+                self.st.preview_close_hot = hot;
+                self.dirty |= topic::VIEW;
+            }
+        }
         // Pointing chooses in the switcher only after the cursor has moved.
         if self.panel() == Some(&What::Switcher) && self.switch_cursor.is_none() {
             let over = spot.as_ref().and_then(|s| window_of(&s.act));
@@ -641,7 +657,7 @@ impl App {
                     _ => None,
                 };
                 let launcher_since = (button == Button::Left && slot == Slot::Bar(Island::Launcher) && matches!(spot.act, Act::Toggle(What::Start))).then(Instant::now);
-                Grab::Press { win: h, slot, place, target: press_target(&spot.act, &spot.label), button, shift: win::held(VK_SHIFT), x, y, drag, pin, launcher_since }
+                Grab::Press { win: h, slot, place, target: press_target(&spot.act, &spot.label, &self.st.wins), button, shift: win::held(VK_SHIFT), x, y, drag, pin, launcher_since }
             }
         };
     }
@@ -686,7 +702,7 @@ impl App {
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || press_target(&spot.act, &spot.label) != target || spot.drag != drag {
+                if hit != Some((slot, Some(place))) || press_target(&spot.act, &spot.label, &self.st.wins) != target || spot.drag != drag {
                     return;
                 }
                 if pin.is_some() && !matches!(&spot.act, Act::StartTile(t) if Some(t) == pin.as_ref()) {
@@ -711,10 +727,11 @@ impl App {
                         };
                         self.act(act, at);
                     }
-                    Button::Middle => match spot.act {
-                        Act::App(id) | Act::One(id, _) => self.act(Act::NewWindow(id), at),
-                        _ => {}
-                    },
+                    Button::Middle => {
+                        if let Some(action) = middle_action(self.panel(), slot, spot.act) {
+                            self.act(action, at);
+                        }
+                    }
                 }
             }
             Grab::Press { slot, place, .. } => {
@@ -1537,7 +1554,7 @@ impl App {
         if self.hover.is_some_and(|h| swapped.contains(&(h.0, h.1))) {
             self.hover = None;
         }
-        if self.panel() == Some(&What::Switcher) && self.switch_cursor.is_none() {
+        if matches!(self.panel(), Some(What::Windows(_))) || (self.panel() == Some(&What::Switcher) && self.switch_cursor.is_none()) {
             // Once a window has closed, there is another one at the same place.
             let over = self.hover.and_then(|(w, s, p)| window_of(&self.screens[self.index(w)?].spot(s, p?)?.0.act));
             if over != self.st.pointed {
@@ -1863,6 +1880,15 @@ fn beside(open: Option<&What>, hit: Option<(Slot, Option<Place>)>) -> bool {
     open == Some(&What::Switcher) && !matches!(hit, Some((Slot::Sheet, _)))
 }
 
+// Keep the Dock icon's existing shortcut. Only a preview represents one closeable window.
+fn middle_action(panel: Option<&What>, slot: Slot, act: Act) -> Option<Act> {
+    match act {
+        Act::Window(h) | Act::CloseWindow(h) if slot == Slot::Pop && matches!(panel, Some(What::Windows(_))) => Some(Act::CloseWindow(h)),
+        Act::App(id) | Act::One(id, _) => Some(Act::NewWindow(id)),
+        _ => None,
+    }
+}
+
 /// The window a button is about.
 fn window_of(act: &Act) -> Option<isize> {
     match act {
@@ -1924,12 +1950,34 @@ mod tests {
 
     #[test]
     fn luma_presses_follow_the_same_window_even_if_its_title_changes() {
+        let press_target = |act: &Act, label: &str| press_target(act, label, &[]);
         let first = press_target(&Act::Window(10), "Untitled");
         assert_eq!(first, press_target(&Act::Window(10), "Saved"));
         assert_ne!(first, press_target(&Act::Window(11), "Untitled"));
         assert_ne!(first, press_target(&Act::CloseWindow(10), "Untitled"));
         assert_ne!(press_target(&Act::One("app".into(), 1), "Tab"), press_target(&Act::One("app".into(), 2), "Tab"));
         assert_ne!(press_target(&Act::App("a".into()), "App"), press_target(&Act::App("b".into()), "App"));
+    }
+
+    #[test]
+    fn luma_close_requires_same_windows_and_same_processes_on_release() {
+        let group = |pid| press_target(&Act::CloseGroup(vec![(10, 1), (11, pid)]), "关闭所有窗口", &[]);
+        assert_ne!(group(2), group(3));
+        let win = |pid| wins::Win { hwnd: 10, title: "".into(), exe: "".into(), aumid: "".into(), pid, minimized: false, monitor: 1 };
+        for act in [Act::Window(10), Act::CloseWindow(10)] {
+            assert_ne!(press_target(&act, "", &[win(1)]), press_target(&act, "", &[win(2)]));
+        }
+    }
+
+    #[test]
+    fn luma_middle_click_closes_only_the_pointed_preview() {
+        let panel = What::Windows("test".into());
+        for act in [Act::Window(12), Act::CloseWindow(12)] {
+            assert!(matches!(middle_action(Some(&panel), Slot::Pop, act), Some(Act::CloseWindow(12))));
+        }
+        assert!(middle_action(Some(&What::Switcher), Slot::Pop, Act::Window(12)).is_none());
+        assert!(middle_action(Some(&panel), Slot::Menu, Act::Window(12)).is_none());
+        assert!(matches!(middle_action(None, Slot::Bar(Island::Apps), Act::One("test".into(), 12)), Some(Act::NewWindow(_))));
     }
 
     #[test]
