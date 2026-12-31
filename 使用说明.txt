@@ -1,4 +1,4 @@
-LumaDeck 0.2.9 · Windows x64 安装版
+LumaDeck 0.2.10 · Windows x64 安装版
 
 安装与卸载
 双击 LumaDeck-Setup.exe，安装到当前用户的 %LOCALAPPDATA%\Programs\LumaDeck。默认创建桌面和开始菜单快捷方式。个人设置保存在安装目录的 LumaDeck.data 中，与便携版和 BrimDeck 分开。
@@ -77,10 +77,11 @@ LumaDeck 不读取聊天记录或通知正文，保留 Windows 原生通知横�
 查看 AI 用量与历史
 1. 在「常规」选择「上岛下栏」和「悬浮横线」，开启「AI 用量与历史统计」。全新安装默认关闭。覆盖升级时会保留个人偏好。
 2. 鼠标悬停在顶部横线上，展开后选择「AI 用量」或「统计」。可按应用和日期查看模型明细、Token、费用估算和趋势。图钉可临时固定面板，按 Esc 收起。
-3. 在设置窗口左侧点击「AI 用量」，选择 Codex、Antigravity 或 OpenCode。可切换「自动同步用量」或点击「立即同步」。可用历史取决于本机保留的记录。顶部默认显示 Codex 和 Antigravity 剩余额度。OpenCode 可单独保留历史统计，按需开启「同时显示 OpenCode 额度」。常显胶囊和合并布局使用本地摘要，Antigravity 标注上次读数，过期后不再显示数值。
+3. 在设置窗口左侧点击「AI 用量」，选择 Codex、Antigravity 或 OpenCode。可切换「自动同步用量」或点击「立即同步」。可用历史取决于本机保留的记录。顶部额度和历史用量默认只选 Codex、Antigravity。OpenCode 需先开启历史用量来源，再按需开启「同时显示 OpenCode 额度」。常显胶囊和合并布局使用本地摘要，Antigravity 标注上次读数，过期后不再显示数值。
 
 联网与数据
-「实时查询账号额度」全新安装默认关闭。确认开启后，同步时会使用已有登录状态向已选客户端或对应服务商查询额度。只想看本地记录时，可在设置窗口左侧的「AI 用量」中关闭实时查询。
+在「AI 用量 → 实时查询账号额度」下可分别开启各应用的实时查询。新装时各项默认关闭，升级时保留此前已开启实时查询的来源。关闭某项后仍可查看该应用的本机历史记录。
+Antigravity 实时额度使用官方 CLI 当前登录的账号。请安装或更新官方 CLI 并登录，确认 agy usage --json 可用。CLI 缺失或未登录时，顶部会提示原因。网络中断或查询超时时，最近的有效值会标注上次读取时间。
 「模型价格」支持搜索、添加和编辑单价，手动价格优先。点击「更新价格」并确认后才会从 OpenRouter 下载公开价表。费用为估算值。
 设置与缓存保存在 LumaDeck.data，与原 BrimDeck 的配置和缓存分开。关闭 AI 用量总开关会停止同步并清除本程序的用量汇总，保留原始记录。本版无音乐、歌词或通知中心入口。
 
@@ -88,4 +89,4 @@ LumaDeck 不读取聊天记录或通知正文，保留 Windows 原生通知横�
 右键点击日期或状态栏图标，选择「退出 LumaDeck」。也可以运行 LumaDeck.exe --quit。正常退出或主程序意外终止后，LumaGuard.exe 会尝试恢复本次隐藏的任务栏和工作区。请勿同时强制结束守护进程。若显示设置、资源管理器或工作区已变化，守护进程会避免覆盖新的状态。
 
 来源与许可
-Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.9-source.zip。
+Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.10-source.zip。

@@ -323,7 +323,7 @@ public sealed partial class SettingsWindow
             (SizePage, "顶部灵动岛 长度 厚度 宽度 高度 自动 大小"),
             (InteractionSettingsPage, "顶部灵动岛 悬停 点击 延迟 右击 滚轮"),
             (MonitorSettingsPage, "进程排行 CPU 内存 温度 网速 实时上传和下载速度 磁盘 存储"),
-            (UsageSettingsPage, "Codex Antigravity 反重力 OpenCode 同步 额度 实时查询 历史 账号 来源"),
+            (UsageSettingsPage, "Codex Antigravity 反重力 agy CLI OpenCode 同步 额度 实时查询 历史 账号 来源"),
             (PricingSettingsPage, "价格 费用 模型 成本 计费")
         })
         {

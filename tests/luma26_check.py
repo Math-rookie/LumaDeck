@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.9 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.10 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots."""
 from ctypes import *
 from ctypes.wintypes import *
@@ -1033,7 +1033,9 @@ try:
 
     st=json.loads(ic.read_text('utf-8-sig'))
     log('WPF style',[(k,st[k]) for k in ('Style','LineTop','LineThickness','LineLength','Width','Height','ShowTrayIcon','UsageAutoSync','QuotaAlerts')])
-    assert st['LineTop']==0 and st['Style']==2 and not st['ShowTrayIcon'] and st['UsageAutoSync'] and not st['LiveAccountQuota'] and not st['QuotaAlerts']
+    assert st['LineTop']==0 and st['Style']==2 and not st['ShowTrayIcon'] and st['UsageAutoSync'] and not st['QuotaAlerts']
+    assert st['LumaUsageVersion']==2 and 'LiveAccountQuota' not in st and all(not a['LiveQuota'] for a in st['Apps'])
+    assert [a['QuotaSource'] for a in st['Apps'] if a['Enabled']]==['codex','antigravity'] and not st['ShowOpenCodeQuota']
     assert not (ic.parent/'quota.txt').exists()
     # Only a local setting in this specific test copy is changed.
     def option(k,a,b):
@@ -1276,13 +1278,13 @@ try:
     s=observe('fresh standalone host for synthetic migration',lambda z:z.layout('dock') and len(islands())==1,9)
     assert tomllib.loads(cfg.read_text('utf8'))['general']['smart_immersion'] is False
     capsule_regions(s,label='restarted at default')
-    waitfor('migrated old preferences',lambda:json.loads(ic.read_text('utf-8-sig')).get('LumaUsageVersion')==1)
+    waitfor('migrated old preferences',lambda:json.loads(ic.read_text('utf-8-sig')).get('LumaUsageVersion')==2)
     assert not cache.exists()
     option('show_quota','false','true')
     waitfor('manual enable reads two local days',cache.exists)
     seen=json.loads(cache.read_text('utf-8-sig'))['Providers']
     assert len(seen)==1 and len(seen[0]['Days'])==2 and all(d['Model']=='test-sample' and d['Output']==20 for d in seen[0]['Days'])
-    assert not json.loads(ic.read_text('utf-8-sig'))['LiveAccountQuota']
+    assert all(not a['LiveQuota'] for a in json.loads(ic.read_text('utf-8-sig'))['Apps'])
     option('show_quota','true','false')
     waitfor('disabled clears only private aggregate',lambda:not cache.exists())
     assert run('--quit')==0

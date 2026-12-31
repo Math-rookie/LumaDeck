@@ -450,8 +450,17 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
             Toggle("右击展开的面板打开设置", S.RightClickSettings, v => Change(s => s.RightClickSettings = v)));
     }
 
-    private (bool Enabled, bool Automatic, bool Live, bool Hidden) _usageState;
-    private (bool, bool, bool, bool) UsageState() => (_app.UsageEnabled, S.UsageAutoSync, S.LiveAccountQuota, _app.UserHidden);
+    private (bool Enabled, bool Automatic, bool Hidden) _usageState;
+    private (bool, bool, bool) UsageState() => (_app.UsageEnabled, S.UsageAutoSync, _app.UserHidden);
+
+    private bool ConfirmLiveQuota(AppEntry entry)
+    {
+        string query = entry.Id == ProviderId.Antigravity
+            ? "同步时仅通过官方 CLI 执行 agy usage --json，使用 CLI 当前登录的账号。未安装或未登录时将跳过额度查询。"
+            : $"同步时使用 {entry.Name} 现有的登录状态向服务商查询额度。";
+        return Confirm($"开启 {entry.Name} 实时额度？", query + "查询可能需要联网。关闭后仍可查看本机历史用量。",
+            "开启实时查询", danger: false);
+    }
 
     private void UsagePreferences()
     {
@@ -466,37 +475,42 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         SectionTitle("历史用量来源");
         Group(S.Apps.Select(entry => Toggle(entry.Name, entry.Enabled, selected =>
         {
-            if (selected && S.LiveAccountQuota && S.ShowsQuota(entry.Id) &&
-                !Confirm("为此来源查询实时额度？",
-                    $"启用 {entry.Name} 后，同步时会使用它现有的登录状态，向该客户端或对应服务商查询额度。如只想读取本地记录，请先关闭「实时查询账号额度」。",
-                    "启用来源", danger: false))
+            if (_app.UsageEnabled) Change(s =>
             {
-                ShowPage(UsageSettingsPage);
-                return;
-            }
-            if (_app.UsageEnabled) Change(s => s.SetEnabled(entry.Id, selected));
+                s.SetEnabled(entry.Id, selected);
+                if (!selected) s.SetLiveQuota(entry.Id, false);
+            });
             ShowPage(UsageSettingsPage);
         }, enabled: enabled)).ToArray());
 
-        SectionTitle("顶部额度");
         bool openCode = S.Entry(ProviderId.OpenCode)?.Enabled == true;
+        SectionTitle("顶部额度");
         Group(Toggle("同时显示 OpenCode 额度", S.ShowOpenCodeQuota, selected =>
         {
-            if (selected && S.LiveAccountQuota &&
-                !Confirm("为 OpenCode 查询实时额度？",
-                    "同步时会使用 OpenCode 的登录状态向对应服务商查询额度。如只需历史统计，请保持关闭。",
-                    "显示并查询", danger: false))
+            if (_app.UsageEnabled) Change(s =>
+            {
+                s.ShowOpenCodeQuota = selected;
+                if (!selected) s.SetLiveQuota(ProviderId.OpenCode, false);
+            });
+            ShowPage(UsageSettingsPage);
+        }, enabled: enabled && openCode, help: "默认显示 Codex 和 Antigravity。要添加 OpenCode，请先开启它的历史用量。"));
+
+        SectionTitle("实时查询账号额度");
+        Group(S.Apps.Select(entry => Toggle($"{entry.Name} 实时额度", entry.LiveQuota, live =>
+        {
+            if ((live && !ConfirmLiveQuota(entry)) || !_app.UsageEnabled ||
+                (live && (S.Entry(entry.Id)?.Enabled != true || !S.ShowsQuota(entry.Id))))
             {
                 ShowPage(UsageSettingsPage);
                 return;
             }
-            if (_app.UsageEnabled) Change(s => s.ShowOpenCodeQuota = selected);
-            ShowPage(UsageSettingsPage);
-        }, enabled: enabled && openCode));
-        var display = TextLine("默认只显示已选来源中的 Codex 和 Antigravity。OpenCode 的历史统计独立保留。", 12, TextSecondary);
-        display.TextWrapping = TextWrapping.Wrap;
-        display.Margin = new Thickness(4, 3, 4, 6);
-        _content.Children.Add(display);
+            Change(s => s.SetLiveQuota(entry.Id, live));
+        }, enabled: enabled && entry.Enabled && S.ShowsQuota(entry.Id),
+            help: entry.Id == ProviderId.Antigravity ? "需要安装并登录支持 agy usage --json 的官方 CLI。" : null)).ToArray());
+        var privacy = TextLine("实时查询默认关闭。关闭某项后，仍可查看该应用的本机历史记录。", 12, TextSecondary);
+        privacy.TextWrapping = TextWrapping.Wrap;
+        privacy.Margin = new Thickness(4, 3, 4, 6);
+        _content.Children.Add(privacy);
 
         var sync = ActionButton("立即同步", () =>
         {
@@ -513,28 +527,10 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
             _content.Children.Add(tip);
         }
         Group(Toggle("自动同步用量", S.UsageAutoSync, v =>
-            {
-                if (_app.UsageEnabled) Change(s => s.UsageAutoSync = v);
-                _usageState = UsageState();
-            }, enabled: enabled),
-            Toggle("实时查询账号额度", S.LiveAccountQuota, live =>
-            {
-                if (live && (!_app.UsageEnabled ||
-                    !Confirm("开启实时查询账号额度？",
-                        "每次同步时，仅为顶部显示额度的应用使用已有登录状态，向对应客户端或服务商查询额度。查询可能需要联网。关闭后只读取本地记录，仍可查看历史统计和本地额度。",
-                        "开启实时查询", danger: false) || !_app.UsageEnabled))
-                {
-                    ShowPage(UsageSettingsPage);
-                    return;
-                }
-                Change(s => s.LiveAccountQuota = live);
-                _usageState = UsageState();
-            }, enabled: enabled || S.LiveAccountQuota));
-
-        var privacy = TextLine("实时查询默认关闭。开启后仅查询顶部显示额度的应用。历史统计只读取本机记录。", 12, TextSecondary);
-        privacy.TextWrapping = TextWrapping.Wrap;
-        privacy.Margin = new Thickness(4, 3, 4, 6);
-        _content.Children.Add(privacy);
+        {
+            if (_app.UsageEnabled) Change(s => s.UsageAutoSync = v);
+            _usageState = UsageState();
+        }, enabled: enabled));
     }
 
     private void ShowPageCore(int page)

@@ -8,7 +8,7 @@ namespace BrimDeck.Core;
 public static class ProviderCatalog
 {
     public static readonly ProviderId[] BuiltIns = [ProviderId.Claude, ProviderId.Codex, ProviderId.Antigravity, ProviderId.Cursor];
-    // Sources read automatically from local applications; only the first four are added to new settings by default.
+    // Local application sources. LumaDeck chooses its defaults in DeckSettings.
     public static readonly ProviderId[] AutomaticSources = [.. BuiltIns, ProviderId.GrokBot, ProviderId.ZCode, ProviderId.Dsh, ProviderId.Copilot, ProviderId.Kimi, ProviderId.OpenCode, ProviderId.CodeAgent, ProviderId.CommandCode, ProviderId.WorkBuddy, ProviderId.WorkBuddyAi, ProviderId.CodeBuddy, ProviderId.CodeBuddyCn, ProviderId.MiMo, ProviderId.MiMoLinked, ProviderId.Qoder, ProviderId.QoderCn, ProviderId.QwenWorkCn, ProviderId.QwenWork, ProviderId.Trae, ProviderId.TraeCn, ProviderId.Qianwen, ProviderId.QwenCloud, ProviderId.Doubao, ProviderId.Dola, ProviderId.Muse];
     // Sources that need a browser sign-in in settings are read automatically after it, so the menu lists them with the automatic sources.
     public static readonly ProviderId[] Sources = [.. AutomaticSources, ProviderId.GlmChina, ProviderId.GlmGlobal, ProviderId.MiMoApi, ProviderId.MiMoTokenPlan, ProviderId.DeepSeek, ProviderId.KimiApi, ProviderId.KimiPlatform, ProviderId.OpenCodeGo, ProviderId.CommandCodeApi, ProviderId.OpenRouter, ProviderId.NewApi, ProviderId.Sub2Api, ProviderId.VolcengineArk, ProviderId.BytePlusArk, ProviderId.Custom];
@@ -28,7 +28,7 @@ public static class ProviderCatalog
         ProviderId.WorkBuddyAi => Loc.T("WorkBuddy AI 桌面版本机会话", "Local WorkBuddy AI desktop app sessions"),
         ProviderId.Claude => Loc.T("Claude Code + Claude 桌面版", "Claude Code + Claude desktop app"),
         ProviderId.Codex => Loc.T("Codex 桌面版 + Codex CLI", "Codex desktop app + Codex CLI"),
-        ProviderId.Antigravity => Loc.T("Antigravity 桌面版 + Antigravity CLI", "Antigravity desktop app + Antigravity CLI"),
+        ProviderId.Antigravity => Loc.T("Antigravity 桌面版和 CLI 的本机历史记录", "Local history from the Antigravity desktop app and CLI"),
         ProviderId.ZCode => Loc.T("ZCode 桌面应用", "ZCode desktop app"),
         ProviderId.Dsh => Loc.T("DeepSeek Harness 桌面版 + 本地 Web 版", "DeepSeek Harness desktop app + local web app"),
         ProviderId.Kimi => Loc.T("Kimi Code CLI + 桌面版 + VS Code 扩展", "Kimi Code CLI + desktop app + VS Code extension"),
@@ -41,13 +41,11 @@ public static class ProviderCatalog
         ProviderId.Trae or ProviderId.TraeCn => Loc.T($"{Name(id)} 本机会话", $"Local {Name(id)} sessions"),
         _ => Name(id)
     };
-    // Antigravity reads from the running desktop app or IDE first, keeps the last valid reading after closing,
-    // and can optionally fall back to the CLI in Settings when neither is running.
     public static string QuotaDescription(ProviderId id) => id switch
     {
         ProviderId.Copilot => Loc.T("自动读取 Copilot 桌面版、Copilot CLI 或本机配额快照，也可通过 Copilot 登录", "Read from the Copilot app, Copilot CLI or a local quota snapshot, or sign in through Copilot"),
-        ProviderId.Antigravity => Loc.T("读取正在运行的 Antigravity 桌面版或 IDE，关闭后显示上次读数；两者都未运行时，可在设置中开启“通过 CLI 读取”",
-            "Read from the running Antigravity desktop app or IDE, showing the last reading after it closes; while neither runs, \"Read via CLI\" can be turned on in Settings"),
+        ProviderId.Antigravity => Loc.T("开启实时额度后，仅通过官方 Antigravity CLI 查询当前登录账号的额度。",
+            "When enabled, live quota is read only through the official Antigravity CLI for its signed-in account."),
         ProviderId.Dsh => Loc.T("DeepSeek Harness 桌面版或本地 Web 版登录的 DeepSeek 账户余额；未登录账户时使用其中保存的 API 密钥",
             "The balance of the DeepSeek account that the DeepSeek Harness desktop app or local web app signed in with; without a signed-in account, the API key saved there is used"),
         ProviderId.Cursor => Loc.T("读取 Grok Build 桌面版登录账户的额度，CLI 使用同一账户时共享额度",

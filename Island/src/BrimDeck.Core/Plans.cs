@@ -7,13 +7,6 @@ public static class PlanParser
 {
     public static string Cursor(JsonElement root) => root.Get("membershipType").Text().Trim();
 
-    public static string Antigravity(JsonElement root)
-    {
-        var status = root.Get("userStatus");
-        var tier = status.Get("userTier").Get("name").Text().Trim();
-        return tier.Length > 0 ? tier : status.Get("planStatus").Get("planInfo").Get("planName").Text().Trim();
-    }
-
     // Claude Code's local account record. On a Team seat the organization's tier is the Team's default ("default_raven") and the
     // seat's own tier is userRateLimitTier.
     public static string ClaudeProfile(JsonElement root)

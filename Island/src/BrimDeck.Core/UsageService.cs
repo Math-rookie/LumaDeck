@@ -1,18 +1,13 @@
 // BrimDeck Lite | adapted from BrimDeck v1.4.4 for personal use.
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
 
 namespace BrimDeck.Core;
 
-public sealed record LocalEndpoint(int Port, string Scheme, string Token);
 public interface IDesktopSources
 {
-    Task<IReadOnlyList<LocalEndpoint>> FindAntigravityAsync(CancellationToken cancellation);
-    // Whether the last FindAntigravityAsync found Antigravity's language server without endpoints because its command line
-    // could not be read (Antigravity runs as administrator) and it wrote no service file.
-    bool AntigravityUnreadable => false;
+    Task<AntigravityCliResult> ReadAntigravityCliAsync(CancellationToken cancellation);
     // Runs a read-only query against a local SQLite database; null means the database could not be opened or queried.
     IReadOnlyList<string?[]>? QueryDatabase(string database, string sql) => null;
     // Visit one binary column while each SQLite row is valid. Discard partial results on failure.
@@ -28,16 +23,9 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
     public TimeSpan Deadline { get; init; } = TimeSpan.FromSeconds(90);
     private readonly AntigravityUsage _antigravity = new();
     private readonly SqliteUsageCache _sqliteCache = new();
-    private HttpClient? _antigravityHttp;
-    private volatile HashSet<int> _antigravityPorts = [];
-    private readonly object _antigravityHttpGate = new();
-    private sealed record AntigravityReading(DateTimeOffset Time, List<UsageMetric> Metrics, string Plan, string PlanSource, string Source, bool FromCli, bool Restored = false);
-    private sealed class AntigravityState
-    {
-        public AntigravityReading? Reading;
-
-    }
-    private readonly AntigravityState _antigravityState = new();
+    private const string CliSource = "Antigravity CLI";
+    private sealed record AntigravityReading(DateTimeOffset Time, List<UsageMetric> Metrics);
+    private volatile AntigravityReading? _lastCli;
     private readonly SemaphoreSlim _gate = new(1);
     private static string Clock(DateTimeOffset time, DateTimeOffset now) => time.Wall().ToString(time.Wall().Date == now.Wall().Date ? "HH:mm" : "MM-dd HH:mm");
     public async Task<List<ProviderSnapshot>> RefreshAsync(DeckSettings settings, CancellationToken cancellation = default, DateTime? usageStart = null,
@@ -52,7 +40,8 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
             var required = settings.RequiredProviders
                 .Where(id=>id is ProviderId.Codex or ProviderId.Antigravity or ProviderId.OpenCode).ToList();
             // A history-only source must not trigger account discovery, even if live queries are enabled for other apps.
-            var live = settings.LiveAccountQuota ? settings.QuotaApps.Select(app => app.QuotaSource).ToHashSet() : [];
+            var live = settings.QuotaApps.Select(app => app.QuotaSource).Where(settings.LiveQuotaEnabled).ToHashSet();
+            if (!live.Contains(ProviderId.Antigravity)) _lastCli = null;
             var tasks = required.Select(id => FetchAsync(id, usageStart, deadline.Token, cancellation, live.Contains(id))).ToList();
             var result = new List<ProviderSnapshot>();
             while (tasks.Count > 0)
@@ -138,7 +127,7 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
                     break;
                 }
                 case ProviderId.Antigravity:
-                    await ReadAntigravityAsync(snapshot, now, start, ct, lifetime);
+                    await ReadAntigravityAsync(snapshot, ct);
                     break;
                 case ProviderId.OpenCode:
                     await ReadOpenCodeAsync(snapshot, now, ct);
@@ -161,145 +150,83 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
                 _ => Loc.T("账户接口暂时不可用", "The account API is temporarily unavailable.")
             };
         }
-        // The overall deadline (or WMI timeout) ends here too: what was read locally stays, and only the quota part is marked as not read.
+        // The overall deadline ends here too: what was read locally stays, and only the quota part is marked as not read.
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException && !lifetime.IsCancellationRequested)
         { failed = true; snapshot.StatusLabel = Loc.T("读取超时", "Timed out"); snapshot.Status = Loc.T("读取超时，稍后重试", "Reading timed out. Retrying later."); }
         catch (InvalidDataException)
         { failed = true; snapshot.StatusLabel = Loc.T("数据不可用", "Data unavailable"); snapshot.Status = Loc.T("数据格式发生变化，暂时无法读取配额", "The data format has changed, so the quota cannot be read for now."); }
-        catch (System.Runtime.InteropServices.COMException)
-        { failed = true; snapshot.StatusLabel = Loc.T("检测失败", "Detection failed"); snapshot.Status = Loc.T("本地服务检测失败，稍后重试", "Detecting the local service failed. Retrying later."); }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or FormatException)
         { failed = true; snapshot.StatusLabel = Loc.T("读取失败", "Read failed"); snapshot.Status = Loc.T("暂时无法读取数据，稍后重试", "The data cannot be read right now. Retrying later."); }
         if (failed && id == ProviderId.Antigravity) TryShowRetainedAntigravity(snapshot, now, snapshot.StatusLabel, snapshot.Status);
-        if (!snapshot.LiveQuota && snapshot.Quotas.Count > 0) snapshot.Source = Loc.T("本地配额快照 · 可能已过时", "Local quota snapshot · may be outdated");
+        if (!snapshot.LiveQuota && !snapshot.IsStale && snapshot.Quotas.Count > 0) snapshot.Source = Loc.T("本地配额快照 · 可能已过时", "Local quota snapshot · may be outdated");
         return snapshot;
     }
 
     public void RestoreLastReadings(IEnumerable<ProviderSnapshot> restored)
     {
-        if (restored.FirstOrDefault(s=>s.Id==ProviderId.Antigravity && s.QuotaTime.HasValue && s.Metrics.Count>0) is { } a)
-            lock (_antigravityState) _antigravityState.Reading = new(a.QuotaTime!.Value, a.Metrics.ToList(), a.Plan, a.PlanSource, a.Source, false, true);
+        var last = restored.FirstOrDefault(s => s.Id == ProviderId.Antigravity && s.Source == CliSource && s.Metrics.Count > 0);
+        _lastCli = last?.QuotaTime is { } at ? new(at, last.Metrics.ToList()) : null;
     }
-    private static bool StillHolds(UsageMetric metric, DateTimeOffset now) =>
-        (metric.ResetAt is not { } reset || reset > now) && (metric.ExpiresAt is not { } end || end > now);
-    private static bool Recent(DateTimeOffset time, DateTimeOffset now) => time <= now.AddMinutes(5) && now - time <= UsageLastSeen.MaxAge;
-    private static bool ShowAntigravityReading(ProviderSnapshot snapshot, AntigravityReading reading, DateTimeOffset now,
-        bool stale, string? statusLabel = null, string? reason = null)
+
+    private void TryShowRetainedAntigravity(ProviderSnapshot snapshot, DateTimeOffset now, string label, string reason)
     {
-        if (stale && !Recent(reading.Time, now)) return false;
-        var metrics = reading.Metrics.Where(m => StillHolds(m, now)).ToList();
-        if (metrics.Count == 0) return false;
+        var last = _lastCli;
+        if (last is null || last.Time > now || now - last.Time > UsageLastSeen.MaxAge) return;
+        var metrics = last.Metrics.Where(m => (m.ResetAt is null || m.ResetAt > now) && (m.ExpiresAt is null || m.ExpiresAt > now)).ToList();
+        if (metrics.Count == 0) return;
         snapshot.Quotas = [.. metrics.Where(m => m.Kind == MetricKind.Percent && m.Percent is not null)
             .Select(m => new Quota(m.Label, m.Percent!.Value, m.ResetAt, m.Window, m.Start))];
         snapshot.Metrics = metrics;
-        snapshot.Plan = reading.Plan;
-        snapshot.PlanSource = reading.PlanSource;
-        Connected(snapshot, reading.Source, reading.Time);
-        if (stale)
-        {
-            snapshot.IsStale = true;
-            snapshot.StatusLabel = statusLabel ?? Loc.T("上次读取", "Last reading");
-            var time = Clock(reading.Time, now);
-            var prefix = (reason ?? "").TrimEnd('。', '.', ' ');
-            snapshot.Status = prefix.Length > 0
-                ? Loc.T($"{prefix}；显示 {time} 读取的额度", $"{prefix}; showing quota read at {time}")
-                : Loc.T($"显示 {time} 读取的额度", $"Showing quota read at {time}");
-        }
-        return true;
+        snapshot.QuotaTime = last.Time;
+        snapshot.Source = CliSource;
+        snapshot.IsStale = true;
+        snapshot.StatusLabel = label;
+        var time = Clock(last.Time, now);
+        snapshot.Status = Loc.T($"{reason} · 上次读取 {time}", $"{reason} · Last reading {time}");
     }
 
-    private bool TryShowRetainedAntigravity(ProviderSnapshot snapshot, DateTimeOffset now, string statusLabel, string reason)
-    {
-        AntigravityReading? reading;
-        lock (_antigravityState) reading = _antigravityState.Reading;
-        return reading is not null && ShowAntigravityReading(snapshot, reading, now, stale: true, statusLabel, reason);
-    }
-    private HttpClient AntigravityClient()
-    {
-        if (_antigravityHttp is { } existing) return existing;
-        lock (_antigravityHttpGate)
-        {
-            return _antigravityHttp ??= new HttpClient(new HttpClientHandler
-            {
-                AllowAutoRedirect = false, UseProxy = false,
-                // Certificate exception is restricted to loopback ports owned by the detected Antigravity process.
-                ServerCertificateCustomValidationCallback = (request, _, _, _) =>
-                    request.RequestUri?.Host == "127.0.0.1" && _antigravityPorts.Contains(request.RequestUri.Port)
-            }) { Timeout = TimeSpan.FromSeconds(3) };
-        }
-    }
-
-    // Randomized for each process. Never serialized, logged or shown in a notification.
     private static string AccountScope(string id) => id.Length == 0 ? "" : StringComparer.OrdinalIgnoreCase.GetHashCode(id).ToString("X8");
 
-    private async Task ReadAntigravityAsync(ProviderSnapshot snapshot, DateTimeOffset now, DateTimeOffset start, CancellationToken ct, CancellationToken lifetime)
+    private async Task ReadAntigravityAsync(ProviderSnapshot snapshot, CancellationToken ct)
     {
-        var endpoints = await desktop.FindAntigravityAsync(ct);
-        if (endpoints.Count > 0)
+        var result = await desktop.ReadAntigravityCliAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        var now = _clock();
+        if (result.Status == AntigravityCliStatus.Ok)
         {
-            var ports = new HashSet<int>();
-            foreach (var ep in endpoints) ports.Add(ep.Port);
-            _antigravityPorts = ports;
-        }
-        var local = endpoints.Count > 0 ? AntigravityClient() : null;
-        foreach (var endpoint in endpoints)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
+            var quotas = QuotaParser.AntigravityCli(result.Report);
+            quotas.RemoveAll(q => q.ResetAt <= now);
+            if (quotas.Count > 0)
             {
-                using var status = await LocalCall(local!, endpoint, "GetUserStatus", new { }, ct);
-                var plan = PlanParser.Antigravity(status.RootElement);
-                var planSource = plan.Length > 0 ? Loc.T("Antigravity 本地账户服务", "Antigravity local account service") : "";
-                var quotas = QuotaParser.Antigravity(status.RootElement);
-                try
-                {
-                    using var summary = await LocalCall(local!, endpoint, "RetrieveUserQuotaSummary", new { }, ct);
-                    var authoritative = QuotaParser.Antigravity(summary.RootElement);
-                    if (authoritative.Count > 0) quotas = authoritative;
-                }
-                catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }
-                if (quotas.Count == 0) continue;
-                var user = status.RootElement.Get("userStatus");
-                var userId = user.Get("userId").Text();
-                snapshot.AccountKey = AccountScope(userId.Length > 0 ? userId : user.Get("email").Text());
-                snapshot.Plan = plan;
-                snapshot.PlanSource = planSource;
                 snapshot.Quotas = quotas;
-                Connected(snapshot, Loc.T("Antigravity 本地服务", "Antigravity local service"), now);
-                var metrics = snapshot.Metrics.ToList();
-                lock (_antigravityState)
-                {
-                    _antigravityState.Reading = new(now, metrics, plan, planSource, snapshot.Source, FromCli: false);
-                }
+                Connected(snapshot, CliSource, now);
+                _lastCli = new(now, snapshot.Metrics.ToList());
                 return;
             }
-            catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }
         }
-        ct.ThrowIfCancellationRequested();
-
-        // Only fall back to the CLI when no local Antigravity app or IDE endpoint is running.
-        // When a local endpoint exists but temporarily fails (e.g. poor network), keep the last reading instead of spawning agy.exe.
-        if (endpoints.Count > 0)
+        (snapshot.StatusLabel, snapshot.Status) = result.Status switch
         {
-            var label = Loc.T("服务暂不可用", "Service unavailable");
-            var reason = Loc.T("检测到 Antigravity，但本地用量服务暂不可用", "Antigravity was found, but its local usage service is unavailable.");
-            if (!TryShowRetainedAntigravity(snapshot, now, label, reason))
-            { snapshot.StatusLabel = label; snapshot.Status = reason; }
-            return;
-        }
-        if (desktop.AntigravityUnreadable)
+            AntigravityCliStatus.NotInstalled => (Loc.T("未安装 CLI", "CLI missing"),
+                Loc.T("请安装官方 Antigravity CLI（agy）", "Install the official Antigravity CLI (agy).")),
+            AntigravityCliStatus.AuthRequired => (Loc.T("未登录 CLI", "Signed out"),
+                Loc.T("请先登录官方 Antigravity CLI", "Sign in to the official Antigravity CLI.")),
+            AntigravityCliStatus.NetworkUnavailable => (Loc.T("网络不可用", "Offline"),
+                Loc.T("Antigravity CLI 暂时无法连接", "Antigravity CLI could not connect.")),
+            AntigravityCliStatus.TimedOut => (Loc.T("查询超时", "Timed out"),
+                Loc.T("Antigravity CLI 查询超时", "Antigravity CLI timed out.")),
+            _ => (Loc.T("额度不可用", "Unavailable"),
+                Loc.T("请检查或更新官方 CLI，确认 agy usage 可用", "Check or update the official CLI and try agy usage."))
+        };
+        if (result.Status is AntigravityCliStatus.NetworkUnavailable or AntigravityCliStatus.TimedOut)
+            TryShowRetainedAntigravity(snapshot, now, snapshot.StatusLabel, snapshot.Status);
+        else
         {
-            var label = Loc.T("无法读取", "Cannot read");
-            var reason = Loc.T("Antigravity 以管理员身份运行，BrimDeck 无法读取。请以普通权限启动 Antigravity", "Antigravity runs as administrator, so BrimDeck cannot read it. Start Antigravity without administrator rights.");
-            if (!TryShowRetainedAntigravity(snapshot, now, label, reason))
-            { snapshot.StatusLabel = label; snapshot.Status = reason; }
-            return;
+            // A signed-out CLI must not bring back the previous account on restart.
+            snapshot.OmitSavedQuota = true;
+            _lastCli = null;
         }
-
-        var missing = Loc.T("未检测到 Antigravity 应用或 IDE 的本地用量服务", "The local usage service of the Antigravity app or IDE was not found.");
-        if (!TryShowRetainedAntigravity(snapshot, now, Loc.T("上次读取", "Last reading"), missing))
-        { snapshot.StatusLabel = Loc.T("服务未就绪", "Service not ready"); snapshot.Status = missing; }
     }
+
     private async Task ReadOpenCodeAsync(ProviderSnapshot snapshot, DateTimeOffset now, CancellationToken ct)
     {
         var credential = OpenCodeUsage.ReadCredential(desktop, _locations.OpenCodeDatabase, _locations.OpenCodeData, _sqliteCache);
@@ -344,14 +271,6 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
         request.Headers.UserAgent.ParseAdd("BrimDeck/0.1");
         return request;
     }
-    private static StringContent JsonBody(object body) => new(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-    private static async Task<JsonDocument> LocalCall(HttpClient client, LocalEndpoint endpoint, string method, object body, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{endpoint.Scheme}://127.0.0.1:{endpoint.Port}/exa.language_server_pb.LanguageServerService/{method}") { Content = JsonBody(body) };
-        request.Headers.TryAddWithoutValidation("x-codeium-csrf-token", endpoint.Token);
-        request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
-        return await SendAsync(client, request, ct);
-    }
     private static async Task<JsonDocument> SendAsync(HttpClient client, HttpRequestMessage request, CancellationToken ct)
     {
         using var response = await client.SendAsync(request, ct);
@@ -366,7 +285,6 @@ public sealed class UsageService(IDesktopSources desktop, DataLocations? locatio
 
     public void Dispose()
     {
-        _antigravityHttp?.Dispose();
         if (http is null) _http.Dispose();
     }
 }

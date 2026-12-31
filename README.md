@@ -1,4 +1,4 @@
-# LumaDeck 0.2.9
+# LumaDeck 0.2.10
 
 Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。两部分的许可和声明分别保留在 Dock 和 Island 目录中。
 
@@ -96,7 +96,11 @@ Codex 日志使用紧凑的记录标识，保留原时间、时区偏移和去�
 右键点击 Dock，选择「LumaDeck 设置 → 常规 → 开机自启动」即可切换，默认关闭。若同时运行原 BrimDeck，安装版会尝试隐藏自己的顶部组件，避免遮挡。
 升级时直接运行新版安装程序，已有设置会保留。卸载请在 Windows「设置 → 应用 → 已安装的应用」中找到 LumaDeck 并选择「卸载」。卸载会移除本安装版的启动项、快捷方式与程序，保留 LumaDeck.data 供以后重装。
 
-设置和缓存保存在程序旁的 LumaDeck.data。全新安装默认关闭「AI 用量与历史统计」和「实时查询账号额度」。开启用量后，悬浮横线展开页支持多来源历史统计，默认额度来源为 Codex 和 Antigravity。OpenCode 历史可以独立保留，额度显示需单独开启。常显胶囊和合并布局读取本地摘要，Antigravity 采用最近仍有效的本地记录。实时查询和下载公开价表分别需要确认。覆盖升级会保留已有的用量、同步及 Codex / Antigravity 实时查询选择。安装包不带个人设置或缓存。具体操作见使用说明.txt。
+设置和缓存保存在程序旁的 LumaDeck.data。全新安装默认关闭「AI 用量与历史统计」。开启后，顶部额度和历史用量默认只选 Codex、Antigravity。OpenCode 需要在「AI 用量」中单独开启历史来源，也可以勾选「同时显示 OpenCode 额度」。
+
+每个来源都有独立的实时查询开关，全新安装默认关闭。升级时，旧版总开关仅应用于原先启用且显示额度的来源。旧版若三个历史来源全开且未选择 OpenCode 额度，会按旧版默认组合迁移为两个来源。关闭实时查询仍可查看本机历史用量。下载公开价表需单独确认。
+
+Antigravity 实时额度来自 [官方 CLI](https://antigravity.google/docs/cli/commands/usage/) 当前登录的账号。LumaDeck 校验 Google 签名并确认登录状态，再执行 `agy usage --json`。如果本机缺少支持该命令的 CLI，请安装或更新官方 CLI 后登录。常显胶囊和合并布局读取本地摘要，过期后隐藏数值。安装包不包含用户数据。具体操作见使用说明.txt。
 
 ## 公开源码与隐私
 
@@ -128,7 +132,7 @@ ISCC.exe .\Installer\LumaDeck.iss
 更新客户端只接受此项目正式发布渠道的 Windows x64 版本。发布者使用 PowerShell 7 在原签名电脑、原 Windows 账户下运行下列命令。脚本只生成本地清单，不联网。正式发布时，标签使用 v 加三段版本号，安装包、签名清单和对应源码一同附在同一正式 Release 上。旧客户端仍需手动安装首个支持此功能的版本。
 
 ~~~powershell
-.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.9
+.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.10
 dotnet run --project .\tests\UpdateChecks\UpdateChecks.csproj -c Release -- .\outputs\LumaDeck-Setup.exe
 ~~~
 

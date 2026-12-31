@@ -49,7 +49,7 @@ pub fn read() -> Readings {
     let gravity = source("antigravity");
     let antigravity_off = gravity.is_some_and(|app| app["Enabled"] == false);
     let antigravity = if local && !antigravity_off {
-        let cli = gravity.is_some_and(|app| app["AntigravityCli"] == true);
+        let cli = gravity.is_some_and(|app| app["LiveQuota"] == true);
         island_json(&island.join("usage-last-seen.json")).and_then(|cache| saved_quota(&cache, now, cli))
     } else {
         None
@@ -75,10 +75,10 @@ fn island_json(path: &Path) -> Option<Value> {
 // The Windows island saves the *used* percentage. Its quota and history timestamps
 // are independent, so a fresh history read cannot revive a stale account quota.
 fn saved_quota(cache: &Value, now: i64, cli: bool) -> Option<SavedQuota> {
-    if cache["Version"] != 1 {
+    if !cli || cache["Version"] != 1 {
         return None;
     }
-    let row = cache["Providers"].as_array()?.iter().find(|p| p["Id"] == "Antigravity" && (cli || p["AntigravityCli"] != true))?;
+    let row = cache["Providers"].as_array()?.iter().find(|p| p["Id"] == "Antigravity" && p["AntigravityCli"] == true)?;
     let time = if row["QuotaAt"].is_null() { &row["ReadAt"] } else { &row["QuotaAt"] };
     if !(0..=DAY).contains(&now.checked_sub(timestamp(time)?)?) {
         return None;
@@ -282,31 +282,31 @@ mod tests {
     fn luma_antigravity_uses_the_saved_quota_time_and_remaining_share() {
         let mut cache = json!({"Version":1,"Providers":[
             {"Id":"OpenCode","ReadAt":100, "Metrics":[{"Kind":"Percent","Percent":1,"Label":"OpenCode"}]},
-            {"Id":"Antigravity","ReadAt":120,"QuotaAt":"1970-01-01T08:01:40.1000000+08:00","Metrics":[
+            {"Id":"Antigravity","AntigravityCli":true,"ReadAt":120,"QuotaAt":"1970-01-01T08:01:40.1000000+08:00","Metrics":[
                 {"Kind":"Percent","Label":"Claude · 5 小时","Window":300,"Percent":25},
                 {"Kind":"Percent","Label":"Gemini · 7 天","Window":10080,"Percent":61},
                 {"Kind":"Percent","Label":"Gemini · 5 小时","Window":300,"Percent":18,"ResetAt":"1970-01-01T00:05:00Z"}
             ]}
         ]});
         let five = Some(SavedQuota { remaining: 82, window: "5 小时", gemini: true });
-        assert_eq!(saved_quota(&cache, 99, false), None);
-        assert_eq!(saved_quota(&cache, 120, false), five);
-        assert_eq!(saved_quota(&cache, 300, false), Some(SavedQuota { remaining: 39, window: "7 天", gemini: true }));
-        assert_eq!(saved_quota(&cache, DAY + 101, false), None);
+        assert_eq!(saved_quota(&cache, 99, true), None);
+        assert_eq!(saved_quota(&cache, 120, true), five);
+        assert_eq!(saved_quota(&cache, 300, true), Some(SavedQuota { remaining: 39, window: "7 天", gemini: true }));
+        assert_eq!(saved_quota(&cache, DAY + 101, true), None);
         cache["Providers"][1]["QuotaAt"] = Value::Null;
-        assert_eq!(saved_quota(&cache, 121, false), five);
-        cache["Providers"][1]["AntigravityCli"] = json!(true);
-        assert_eq!(saved_quota(&cache, 121, false), None);
         assert_eq!(saved_quota(&cache, 121, true), five);
+        assert_eq!(saved_quota(&cache, 121, false), None);
+        cache["Providers"][1]["AntigravityCli"] = json!(false);
+        assert_eq!(saved_quota(&cache, 121, true), None);
     }
 
     #[test]
     fn luma_antigravity_ignores_malformed_expired_and_unknown_data() {
-        let mut cache = json!({"Version":1,"Providers":[{"Id":"Antigravity","ReadAt":"1969-12-31T22:01:40-02:00","Metrics":[
+        let mut cache = json!({"Version":1,"Providers":[{"Id":"Antigravity","AntigravityCli":true,"ReadAt":"1969-12-31T22:01:40-02:00","Metrics":[
             {"Kind":"Percent","Label":"Gemini","Percent":100,"ExpiresAt":121}
         ]}]});
-        assert_eq!(saved_quota(&cache, 120, false).unwrap().remaining, 0);
-        assert_eq!(saved_quota(&cache, 121, false), None);
+        assert_eq!(saved_quota(&cache, 120, true).unwrap().remaining, 0);
+        assert_eq!(saved_quota(&cache, 121, true), None);
         for (path, value) in [
             ("/Version", json!(2)),
             ("/Providers/0/Id", json!("OpenCode")),
@@ -318,7 +318,7 @@ mod tests {
         ] {
             let old = cache.pointer_mut(path).unwrap().take();
             *cache.pointer_mut(path).unwrap() = value;
-            assert_eq!(saved_quota(&cache, 120, false), None, "{path}");
+            assert_eq!(saved_quota(&cache, 120, true), None, "{path}");
             *cache.pointer_mut(path).unwrap() = old;
         }
     }

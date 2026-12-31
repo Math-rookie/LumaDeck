@@ -110,13 +110,6 @@ public partial class App : Application
             Settings.LastPage=DeckPage.Monitor;
             Settings.MonitorPalette=(MonitorPalette)3;
         }
-        bool migrateUsage = Settings.LumaUsageVersion < 1;
-        if (migrateUsage)
-        {
-            Settings.UsageAutoSync = true;
-            Settings.LiveAccountQuota = false;
-            Settings.LumaUsageVersion = 1;
-        }
         bool reposition = Settings.LineTop != _gap || Settings.CapsuleTop != _gap;
         Restrict(Settings);
         Native.Direct3D9Block.Install();
@@ -124,7 +117,7 @@ public partial class App : Application
         SensorGuard.Start(folder);
         UseLanguage(); UseFont(); UseTimeZone();
         PanelTheme.Use(Settings);
-        if (migrateUsage || reposition || Store.IsFirstStart || Store.MigratedStyle || Settings.AppVersion != ApplicationVersion.Current) FlushSettings();
+        if (Store.MigratedUsage || reposition || Store.IsFirstStart || Store.MigratedStyle || Settings.AppVersion != ApplicationVersion.Current) FlushSettings();
         // Keep the first dashboard ready for existing users. A monitor-only session
         // does not need the price catalog, its model indices or an HTTP client.
         if (UsageEnabled) _ = Prices;
@@ -214,7 +207,8 @@ public partial class App : Application
         s.ShowTrayIcon=false;
         s.LineTop = s.CapsuleTop = _gap;
         s.LowQuotaAlerts=s.QuotaResetAlerts=s.QuotaAlerts=false;
-        if (!UsageEnabled) s.LiveAccountQuota = false;
+        if (!UsageEnabled)
+            foreach (var app in s.Apps) app.LiveQuota = false;
         s.UsagePage=s.MonitorPage=true;
     }
     private async Task WatchOwner()
@@ -363,10 +357,10 @@ public partial class App : Application
 
         bool themeChanged = settings.PanelTheme != Settings.PanelTheme || settings.Theme != Settings.Theme;
         bool syncEnabled = !Settings.UsageAutoSync && settings.UsageAutoSync;
-        bool sources = !Settings.EnabledApps.Select(a=>a.Id).SequenceEqual(settings.EnabledApps.Select(a=>a.Id));
         settings.Normalize();
         Restrict(settings);
-        sources |= settings.LiveAccountQuota != Settings.LiveAccountQuota || settings.ShowOpenCodeQuota != Settings.ShowOpenCodeQuota;
+        bool sources = settings.ShowOpenCodeQuota != Settings.ShowOpenCodeQuota ||
+            !Settings.EnabledApps.Select(a => (a.Id, a.LiveQuota)).SequenceEqual(settings.EnabledApps.Select(a => (a.Id, a.LiveQuota)));
         Settings = settings;
         if (sources) InvalidateUsage();
         if (themeChanged)

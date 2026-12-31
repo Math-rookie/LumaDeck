@@ -321,7 +321,38 @@ public static class QuotaParser
     {
         var quotas = new List<Quota>();
         if (string.IsNullOrWhiteSpace(report)) return quotas;
-        foreach (var line in report.Split('\n'))
+        // agy usage --json emits structured quotas and a human-readable response.
+        // Prefer fractional values to avoid rounding, and never interpret token counts as quota.
+        string rows;
+        try
+        {
+            using var json = JsonDocument.Parse(report);
+            var root = json.RootElement;
+            var status = root.Get("status").Text();
+            if (status.Length > 0 && !status.Equals("success", StringComparison.OrdinalIgnoreCase) &&
+                !status.Equals("ok", StringComparison.OrdinalIgnoreCase)) return quotas;
+            var groups = root.Get("command").Get("data").Get("groups");
+            if (groups.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var group in groups.Items())
+                    foreach (var bucket in group.Get("buckets").Items())
+                    {
+                        if (bucket.Get("disabled").ValueKind == JsonValueKind.True ||
+                            bucket.Get("remaining_fraction").Number() is not { } left || left is < 0 or > 1) continue;
+                        var time = bucket.Get("reset_time");
+                        var reset = time.Date();
+                        if (reset is null && time.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) &&
+                            !(time.ValueKind == JsonValueKind.String && time.Text().Length == 0)) continue;
+                        var (label, minutes) = AntigravityBucket(bucket, group.Get("name").Text());
+                        if (label.Length > 0) quotas.Add(new(label, 100 - left * 100, reset, minutes));
+                    }
+                return quotas;
+            }
+            // Older CLI versions include only tabular rows in the same JSON envelope.
+            rows = root.Get("response").Text();
+        }
+        catch (JsonException) { return quotas; }
+        foreach (var line in rows.Split('\n'))
         {
             var fields = line.Split('\t', StringSplitOptions.TrimEntries);
             if (fields.Length != 4 || fields[0].Length == 0 || fields[1].Length == 0 || !fields[2].EndsWith('%')
@@ -342,41 +373,18 @@ public static class QuotaParser
         return quotas;
     }
 
-    public static List<Quota> Antigravity(JsonElement root)
-    {
-        var result = new List<Quota>();
-        var groups = root.Get("response").Get("groups");
-        if (groups.ValueKind != JsonValueKind.Array) groups = root.Get("groups");
-        foreach (var group in groups.Items())
-            foreach (var bucket in group.Get("buckets").Items())
-                if (bucket.Get("remainingFraction").Number() is { } fraction && bucket.Get("disabled").ValueKind != JsonValueKind.True)
-                {
-                    var (label, minutes) = AntigravityBucket(bucket, group.Get("displayName").Text());
-                    result.Add(new(label, (1 - Math.Clamp(fraction, 0, 1)) * 100, bucket.Get("resetTime").Date(), minutes));
-                }
-        if (result.Count > 0) return result;
-        var configs = root.Get("userStatus").Get("cascadeModelConfigData").Get("clientModelConfigs");
-        foreach (var model in configs.Items())
-            if (model.Get("quotaInfo").Get("remainingFraction").Number() is { } fraction)
-                result.Add(new(model.Get("label").Text(), (1 - Math.Clamp(fraction, 0, 1)) * 100, model.Get("quotaInfo").Get("resetTime").Date()));
-        return result;
-    }
-
-    // A quota summary bucket carries an id ("gemini-weekly", "3p-5h"), a window ("weekly", "5h") and sits in a group named by the
-    // service ("Gemini Models", "Claude and GPT models"). Google AI Pro adds a weekly-only Gemini 4 Argon quota whose id has not
-    // been seen, so the window decides the period and an id naming Argon gets a group of its own. Other unknown buckets are
-    // grouped by the service's group name.
     private static (string Label, int? Minutes) AntigravityBucket(JsonElement bucket, string groupName)
     {
-        var id = bucket.Get("bucketId").Text();
+        var id = bucket.Get("id").Text();
         var window = bucket.Get("window").Text().ToLowerInvariant();
-        if (window.Length == 0) window = id.EndsWith("-5h", StringComparison.OrdinalIgnoreCase) ? "5h" : id.EndsWith("-weekly", StringComparison.OrdinalIgnoreCase) ? "weekly" : "";
+        if (id.EndsWith("-5h", StringComparison.OrdinalIgnoreCase)) window = "5h";
+        if (id.EndsWith("-weekly", StringComparison.OrdinalIgnoreCase)) window = "weekly";
         var (period, minutes) = window switch
         {
             "5h" => ("5 小时", (int?)300),
             "daily" or "1d" => ("每日", 1440),
             "weekly" or "7d" => ("每周", 10080),
-            _ => (bucket.Get("displayName").Text() is { Length: > 0 } name ? name : id, (int?)null)
+            _ => (bucket.Get("name").Text() is { Length: > 0 } name ? name : id, (int?)null)
         };
         var group = id.Contains("argon", StringComparison.OrdinalIgnoreCase) ? "Argon"
             : id.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase) ? "Gemini"

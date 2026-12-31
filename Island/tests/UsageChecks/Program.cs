@@ -37,7 +37,7 @@ void Check(bool ok, string name)
 async Task<ProviderSnapshot> Read(DateTime? start = null) =>
     (await source.RefreshAsync(settings, usageStart: start)).Single(s => s.Id == ProviderId.Codex);
 
-Check(!settings.LiveAccountQuota, "account requests disabled by default");
+Check(!settings.LiveQuotaEnabled(ProviderId.Codex), "account requests disabled by default");
 string log = Path.Combine(session, "current.jsonl");
 string auth = Path.Combine(codex, "auth.json");
 string fakeAuth = "{\"tokens\":{\"access_token\":\"" + FixtureHttp.FakeToken + "\"}}";
@@ -141,41 +141,62 @@ Check(mock.Calls == 0, "no HTTP while account access is off");
 var preferences = new SettingsStore(Path.Combine(root, "quota-settings"));
 var defaults = preferences.Load();
 ProviderId[] usual = [ProviderId.Codex, ProviderId.Antigravity];
-Check(defaults.QuotaApps.Select(app => app.Id).SequenceEqual(usual) && !defaults.LiveAccountQuota &&
+Check(defaults.QuotaApps.Select(app => app.Id).SequenceEqual(usual) && defaults.Apps.All(a => !a.LiveQuota) &&
       defaults.QuotaRingRemaining && !defaults.ShowOpenCodeQuota, "two default quota sources, account access off");
 var missing = DashboardUsage.Columns(defaults, [open]);
 Check(missing.Select(col => col.Quota.Id).SequenceEqual(usual) && missing.All(col => col.Quota.Metrics.Count == 0),
       "an available OpenCode reading never replaces a missing quota");
+Check(defaults.StatisticsProviders.SequenceEqual(usual) && defaults.RequiredProviders.SetEquals(usual),
+      "default history and quota exclude OpenCode");
+defaults.SetEnabled(ProviderId.OpenCode, true);
 Check(DashboardUsage.Statistics(defaults, mixed).Single(row => row.Id == ProviderId.OpenCode).Entries.Count == 1,
       "history remains available for a hidden quota");
 defaults.SetEnabled(ProviderId.Antigravity, false);
 var old = System.Text.Json.Nodes.JsonNode.Parse(preferences.Serialize(defaults))!.AsObject();
 old.Remove("ShowOpenCodeQuota");
+old["LumaUsageVersion"] = 1;
+old["LiveAccountQuota"] = true;
+foreach (var entry in old["Apps"]!.AsArray()) entry!.AsObject().Remove("LiveQuota");
 preferences.Write(old.ToJsonString());
 var upgraded = preferences.Load();
 Check(upgraded.QuotaApps.Select(app => app.Id).SequenceEqual([ProviderId.Codex]) && upgraded.Enabled(ProviderId.OpenCode),
       "preference upgrade keeps disabled sources and does not opt into extra quotas");
 upgraded.SetEnabled(ProviderId.Codex, false);
-upgraded.LiveAccountQuota = true;
+Check(upgraded.LiveQuotaEnabled(ProviderId.Codex) && !upgraded.LiveQuotaEnabled(ProviderId.Antigravity) &&
+      !upgraded.LiveQuotaEnabled(ProviderId.OpenCode), "v1 migrates only previously live sources");
+upgraded.SetLiveQuota(ProviderId.OpenCode, true);
 var historyOnly = await source.RefreshAsync(upgraded);
 Check(upgraded.QuotaApps.Count == 0 && historyOnly.Single().Id == ProviderId.OpenCode &&
       historyOnly.Single().UsageAvailable && desktop.Unexpected == 0 && mock.Calls == 0 && desktop.Discovery == 0,
       "a history-only provider never opens credentials or sends requests");
-upgraded.LiveAccountQuota = false;
+upgraded.SetLiveQuota(ProviderId.OpenCode, false);
 upgraded.ShowOpenCodeQuota = true;
 preferences.Save(upgraded);
 var chosen = preferences.Load();
 Check(chosen.QuotaApps.Single().Id == ProviderId.OpenCode && DashboardUsage.Columns(chosen, mixed).Single().Quota.Id == ProviderId.OpenCode &&
-      !chosen.LiveAccountQuota, "explicit OpenCode display selection survives restart without granting account access");
+      !chosen.LiveQuotaEnabled(ProviderId.OpenCode), "explicit OpenCode display selection survives restart without granting account access");
 
-settings.Apps = [Entry(ProviderId.Codex)];
-settings.LiveAccountQuota = true;
+foreach (var entry in old["Apps"]!.AsArray()) entry!["Enabled"] = true;
+preferences.Write(old.ToJsonString());
+var previousDefault = preferences.Load();
+Check(previousDefault.StatisticsProviders.SequenceEqual(usual) && usual.All(previousDefault.LiveQuotaEnabled) &&
+      !previousDefault.LiveQuotaEnabled(ProviderId.OpenCode), "v1 three default histories become two with original live permissions");
+old["ShowOpenCodeQuota"] = true;
+preferences.Write(old.ToJsonString());
+Check(preferences.Load().LiveQuotaEnabled(ProviderId.OpenCode), "explicit v1 OpenCode quota is preserved");
+old["LiveAccountQuota"] = false;
+preferences.Write(old.ToJsonString());
+Check(preferences.Load().Apps.All(a => !a.LiveQuota), "a disabled shared switch grants nothing");
+settings.Apps = [Entry(ProviderId.Codex), Entry(ProviderId.Antigravity)];
+settings.SetLiveQuota(ProviderId.Codex, true);
 var live = await Read();
 Check(mock.Calls == 1 && mock.Codex == 1 && live.LiveQuota &&
       live.Quotas.Single(q => q.Minutes == 300).Remaining == 78 &&
       live.Quotas.Single(q => q.Minutes == 10080).Remaining == 57, "mocked account quota overrides local snapshot");
 Check(live.Entries.Count == recent.Entries.Count && File.ReadAllText(auth) == fakeAuth, "history retained and synthetic login unchanged");
-settings.LiveAccountQuota = false;
+Check(desktop.Discovery == 0, "Codex live on its own never calls agy");
+settings.SetLiveQuota(ProviderId.Codex, false);
+settings.Apps = [Entry(ProviderId.Codex)];
 var offline = await Read();
 Check(mock.Calls == 1 && !offline.LiveQuota && offline.Quotas.Single(q => q.Minutes == 300).Remaining == 72.5,
       "disabling live quota returns to local-only data");
@@ -238,4 +259,63 @@ Check(File.ReadAllText(auth) == fakeAuth && File.ReadAllText(log) == Logs.Contex
       "fixture inputs unchanged");
 Check(File.Exists(Path.Combine(own, "manual-model-prices.json")) && File.Exists(Path.Combine(own, "model-prices.json")),
       "private price persistence");
+// agy CLI 1.6 JSON shape with synthetic, independently chosen window values.
+const string report = """
+{"status":"SUCCESS","response":"ignored","command":{"name":"usage","data":{"groups":[
+  {"name":"Gemini Models","buckets":[
+    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2024-04-05T12:00:00Z"},
+    {"id":"gemini-5h","window":"5h","remaining_fraction":0.725,"reset_time":"2024-03-31T13:00:00Z"},
+    {"id":"bad","remaining_fraction":1.1},{"id":"missing"},{"id":"badtime","remaining_fraction":1,"reset_time":"bad"}]},
+  {"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":1}]}
+]}}}
+""";
+Check(QuotaParser.AntigravityCli(report.Replace("SUCCESS", "success")).Count == 3 &&
+      QuotaParser.AntigravityCli(report.Replace("SUCCESS", "ERROR")).Count == 0, "CLI status success or error");
+var agSettings = preferences.Load();
+agSettings.SetEnabled(ProviderId.OpenCode, false);
+agSettings.SetLiveQuota(ProviderId.Antigravity, true);
+preferences.Save(agSettings);
+agSettings = preferences.Load();
+Check(agSettings.LiveQuotaEnabled(ProviderId.Antigravity) && !agSettings.LiveQuotaEnabled(ProviderId.Codex) &&
+      !File.ReadAllText(preferences.FilePath).Contains("LiveAccountQuota"), "independent settings round-trip");
+desktop.Cli = AntigravityUsage.ClassifyCliOutput(0, report, "");
+async Task<ProviderSnapshot> ReadCli() => (await source.RefreshAsync(agSettings)).Single(r => r.Id == ProviderId.Antigravity);
+var cli = await ReadCli();
+Check(cli.LiveQuota && cli.Source == "Antigravity CLI" && cli.Quotas.Count == 3 && desktop.Discovery == 1 &&
+      mock.Codex == 1 && cli.UsageAvailable && cli.Entries.Count > 0, "only agy invoked, local history intact");
+Check(cli.Quotas[0].Remaining == 0 && cli.Quotas[0].Minutes == 10080 && cli.Quotas[1].Remaining == 72.5 &&
+      cli.Quotas[1].Minutes == 300 && cli.Quotas[1].ResetAt == now.AddHours(1) && cli.Quotas[2].Remaining == 100 && cli.Quotas[2].ResetAt is null,
+      "CLI reset, windows, fractional precision and remaining range");
+Check(AntigravityUsage.ClassifyCliOutput(0, "{}", "").Status == AntigravityCliStatus.Failed &&
+      AntigravityUsage.ClassifyCliOutput(1, report, "please sign in").Status == AntigravityCliStatus.AuthRequired &&
+      AntigravityUsage.ClassifyCliOutput(0, "invalid", "connection refused").Status == AntigravityCliStatus.NetworkUnavailable,
+      "malformed input and nonzero exit never grant a live reading");
+var cliCacheFile = Path.Combine(own,"cli-summary.json");
+var cliStore = new UsageLastSeen(cliCacheFile, () => now);
+cliStore.Save([cli], agSettings);
+Check(cliStore.Load(agSettings).Single().Metrics.Count == 3, "current CLI cache restored");
+agSettings.SetLiveQuota(ProviderId.Antigravity, false);
+Check(cliStore.Load(agSettings).Single().Metrics.Count == 0, "switched-off CLI cache suppressed");
+agSettings.SetLiveQuota(ProviderId.Antigravity, true);
+var stored = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(cliCacheFile))!;
+stored["Providers"]![0]!["AntigravityCli"] = false;
+File.WriteAllText(cliCacheFile, stored.ToJsonString());
+Check(new UsageLastSeen(cliCacheFile, () => now).Load(agSettings).Single().Metrics.Count == 0,
+      "pre-CLI internal quotas never restored");
+desktop.Cli = new(AntigravityCliStatus.TimedOut);
+var stale = await ReadCli();
+Check(stale.IsStale && !stale.LiveQuota && stale.QuotaTime == now, "timeout labels last successful reading");
+foreach (var status in new[] { AntigravityCliStatus.NotInstalled, AntigravityCliStatus.AuthRequired, AntigravityCliStatus.Failed })
+{
+    desktop.Cli = new(status);
+    var failedCli = await ReadCli();
+    cliStore.Save([failedCli], agSettings);
+    Check(cliStore.Load(agSettings).All(s => s.Metrics.Count == 0), "no retained quota on " + status);
+    Check(!failedCli.LiveQuota && failedCli.Metrics.Count == 0 && failedCli.UsageAvailable &&
+          failedCli.Status.Contains("CLI") && mock.Codex == 1, "no fallback or lost history on " + status);
+}
+agSettings.SetLiveQuota(ProviderId.Antigravity, false);
+var cliOff = await ReadCli();
+Check(cliOff.UsageAvailable && !cliOff.LiveQuota && cliOff.Metrics.Count == 0 && desktop.Discovery == 5,
+      "live off preserves local history without invoking agy");
 Console.WriteLine($"PASS  {checks} synthetic checks. Local-only reads, isolated writes, in-memory HTTP and SQLite substitutes.");

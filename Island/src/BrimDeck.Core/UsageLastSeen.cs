@@ -161,9 +161,11 @@ public sealed class UsageLastSeen(string path, Func<DateTimeOffset>? clock = nul
         }
     }
 
+    // Old Antigravity readings came from the internal service. Keep the local totals
+    // but only restore quotas obtained from the official CLI while it is enabled.
     private static StoredProvider FilterCli(StoredProvider stored, DeckSettings settings)
-        => stored.AntigravityCli && !settings.EnabledApps.Any(app => app.QuotaSource == ProviderId.Antigravity && app.AntigravityCli)
-            ? stored with { Metrics = [], Plan = "", AntigravityCli = false } : stored;
+        => stored.Id == ProviderId.Antigravity && (!stored.AntigravityCli || !settings.LiveQuotaEnabled(stored.Id))
+            ? stored with { Metrics = [], Plan = "", QuotaAt = null, AntigravityCli = false } : stored;
 
     private static StoredProvider Merge(StoredProvider fresh, StoredProvider old, DateTimeOffset now)
     {

@@ -194,10 +194,8 @@ public sealed class AppEntry
     // Claude and Grok Bot rows only: read the quota from the account API. When off, the row sends no request and shows the
     // quota the desktop app (Claude or Grok Bot) recorded on this PC. Each row has its own choice.
     public bool QuotaOnline { get; set; } = true;
-    // Antigravity rows only: when neither the Antigravity app nor Antigravity IDE gives the quota, run "agy -p /usage" once
-    // per sync and show what the signed-in Antigravity CLI reports. Antigravity is read once for all its rows, so
-    // the CLI is run while any enabled row has this on. Off by default.
-    public bool AntigravityCli { get; set; }
+    // Independent consent for this source. Historical totals are always read locally.
+    public bool LiveQuota { get; set; }
     // New API, Sub2API and custom rows: also send requests, and so the API key, over plain HTTP to any address, such as a
     // gateway on a NAS or reached through Tailscale. Off by default; HTTP to this PC is allowed either way.
     public bool AllowHttp { get; set; }
@@ -688,7 +686,9 @@ public sealed class DeckSettings
         set => _readings = value;
     }
     public bool UsageAutoSync { get; set; } = true;
-    public bool LiveAccountQuota { get; set; }
+    // Read the old shared switch only during migration. New files store consent per app.
+    [JsonPropertyName("LiveAccountQuota"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyLiveQuota { get; set; }
     // Older LumaDeck builds enabled OpenCode history by default. That setting is not an opt-in to show or query its quota.
     public bool ShowOpenCodeQuota { get; set; }
     public int LumaUsageVersion { get; set; }
@@ -703,9 +703,10 @@ public sealed class DeckSettings
     public bool IncludeWsl { get; set; }
     // Keep the history sources independent of the quota columns and compact rings.
     internal static readonly ProviderId[] LumaSources = [ProviderId.Codex, ProviderId.Antigravity, ProviderId.OpenCode];
+    internal static AppEntry DefaultSource(ProviderId id) => new() { QuotaSource = id, UsageSource = id, Enabled = id != ProviderId.OpenCode };
     public List<AppEntry> Apps
     {
-        get => _apps ??= LumaSources.Select(id => new AppEntry { QuotaSource = id, UsageSource = id }).ToList();
+        get => _apps ??= LumaSources.Select(DefaultSource).ToList();
         set => _apps = value;
     }
 
@@ -754,6 +755,11 @@ public sealed class DeckSettings
     public AppEntry? Entry(ProviderId id) => Apps.FirstOrDefault(app => app.QuotaSource == id);
     public AppEntry? Entry(Guid instanceId) => Apps.FirstOrDefault(app => app.InstanceId == instanceId);
     public bool Enabled(ProviderId id) => RequiredProviders.Contains(id);
+    public bool LiveQuotaEnabled(ProviderId id) => Entry(id)?.LiveQuota == true;
+    public void SetLiveQuota(ProviderId id, bool enabled)
+    {
+        if (Entry(id) is { } app) app.LiveQuota = enabled;
+    }
     public void SetEnabled(ProviderId id, bool enabled)
     {
         var entries = Apps.Where(app => app.QuotaSource == id || app.UsageSource == id).ToList();
@@ -967,6 +973,8 @@ public sealed class SettingsStore(string directory)
     // True when the last Load found no settings file, or none it could understand, and returned defaults.
     public bool IsFirstStart { get; private set; }
     public bool MigratedStyle { get; private set; }
+    public bool MigratedUsage { get; private set; }
+    private const int UsageVersion = 2;
 
     public DeckSettings Load()
     {
@@ -992,14 +1000,30 @@ public sealed class SettingsStore(string directory)
             settings.LineOpens = IndicatorOpens.Panel;
             settings.ClickToExpand = false;
         }
+        MigratedUsage = settings.LumaUsageVersion < UsageVersion;
+        if (MigratedUsage)
+        {
+            if (settings.LumaUsageVersion < 1) settings.UsageAutoSync = true;
+            bool granted = settings.LumaUsageVersion == 1 && settings.LegacyLiveQuota == true;
+            // v1 enabled all three histories by default and recorded no opt-in for history alone.
+            // Keep custom source combinations and explicit OpenCode quota selections.
+            if (!settings.ShowOpenCodeQuota && DeckSettings.LumaSources.All(id => settings.Entry(id)?.Enabled == true))
+                settings.SetEnabled(ProviderId.OpenCode, false);
+            // Never give a newly added source permission from an old shared switch.
+            foreach (var app in settings.Apps)
+                app.LiveQuota = granted && app.Enabled && settings.ShowsQuota(app.Id);
+            settings.LumaUsageVersion = UsageVersion;
+        }
+        settings.LegacyLiveQuota = null;
         settings.Apps = DeckSettings.LumaSources.Select(id => settings.Entry(id) is { } app && app.UsageSource == id ? app :
-            new AppEntry { QuotaSource = id, UsageSource = id }).ToList();
+            DeckSettings.DefaultSource(id)).ToList();
         settings.Normalize();
         return settings;
     }
     public string Serialize(DeckSettings settings)
     {
         settings.AppVersion = ApplicationVersion.Current.ToString();
+        settings.LumaUsageVersion = Math.Max(UsageVersion, settings.LumaUsageVersion);
         return JsonSerializer.Serialize(settings, new JsonSerializerOptions {WriteIndented=true, IgnoreReadOnlyProperties=true});
     }
     public void Save(DeckSettings settings) => Write(Serialize(settings));

@@ -49,14 +49,16 @@ internal sealed class FixtureHttp : HttpMessageHandler
     }
 }
 
-// In-memory replacements for the two SQLite readers and language server discovery.
+// In-memory replacements for the two SQLite readers and the official CLI.
 internal sealed class FixtureDesktop(string openCode, string antigravity, DateTimeOffset now) : IDesktopSources
 {
     public int Discovery, Unexpected, Tables, Blobs;
-    public Task<IReadOnlyList<LocalEndpoint>> FindAntigravityAsync(CancellationToken cancellation)
+    public AntigravityCliResult Cli = new(AntigravityCliStatus.NotInstalled);
+    public Task<AntigravityCliResult> ReadAntigravityCliAsync(CancellationToken cancellation)
     {
         Interlocked.Increment(ref Discovery);
-        return Task.FromResult<IReadOnlyList<LocalEndpoint>>([]);
+        cancellation.ThrowIfCancellationRequested();
+        return Task.FromResult(Cli);
     }
 
     public IReadOnlyList<string?[]>? QueryDatabase(string database, string sql)
