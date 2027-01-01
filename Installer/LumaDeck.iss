@@ -1,4 +1,4 @@
-﻿#define MyVersion "0.2.13"
+﻿#define MyVersion "0.2.15"
 
 [Setup]
 AppId=LumaDeck
@@ -133,6 +133,7 @@ begin
     if not ForceDirectories(Backups) then exit;
     if not CreateDir(Snapshot) then exit;
     if not BackupIfPresent(Home + '\config.toml', Snapshot + '\config.toml') then exit;
+    if not BackupIfPresent(Home + '\ai-reminders.json', Snapshot + '\ai-reminders.json') then exit;
     if not BackupIfPresent(Home + '\Island\settings.json', Snapshot + '\settings.json') then exit;
     Result := True;
   except

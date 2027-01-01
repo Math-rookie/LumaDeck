@@ -191,8 +191,16 @@ impl Controller {
     }
 
     pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, dock_hidden: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
-        let ai = self.ai.next(st, now);
-        let pending = if ai.is_some() {
+        let mut ai = self.ai.next(st, now);
+        let pending = if dock_hidden && ai.is_some_and(|n| n.preview) {
+            let real = self.pending(st);
+            if real.count() > 0 {
+                ai = None;
+                real
+            } else {
+                Hint { ai, expanded: true, ..Default::default() }
+            }
+        } else if ai.is_some() {
             Hint { ai, expanded: true, ..Default::default() }
         } else if dock_hidden {
             self.pending(st)
@@ -294,6 +302,27 @@ mod tests {
         st.owner.insert(hwnd, app.into());
         assert!(st.record_flash(item));
         item
+    }
+
+    #[test]
+    fn luma_ai_test_yields_to_real_chat_and_respects_quiet_corner() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.bar.badges = true;
+        let mut c = Controller { fixture: Some(Fixture::default()), ..Default::default() };
+        let at = Instant::now();
+        let e = crate::ai::Event::parse("deepseek", "approval").unwrap();
+        c.ai.preview(e, &st, at);
+        assert!(c.update(&st, 0, false, true, at).0.is_none());
+        c.fixture.as_mut().unwrap().busy = true;
+        assert!(c.update(&st, 0, true, true, at).0.is_none());
+        let later = at + Duration::from_secs(1);
+        c.fixture.as_mut().unwrap().busy = false;
+        assert!(c.update(&st, 0, true, true, later).0.unwrap().ai.unwrap().preview);
+        let signals = &mut c.fixture.as_mut().unwrap().signals;
+        signals.request("wechat");
+        signals.reconcile_fixture();
+        let real = c.update(&st, 0, true, true, later).0.unwrap();
+        assert!(real.wechat && real.ai.is_none());
     }
 
     #[test]

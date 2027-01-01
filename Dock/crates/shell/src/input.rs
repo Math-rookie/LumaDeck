@@ -1316,6 +1316,8 @@ impl App {
                 }
                 return;
             }
+            // A fresh menu has no focused row. Never submit the underlying launcher search.
+            VK_RETURN | VK_SPACE if menu && self.focus.is_none() => return,
             VK_RETURN if self.focus.is_none() => {
                 if searching {
                     let hit = self.st.results.get(self.st.selected).cloned();

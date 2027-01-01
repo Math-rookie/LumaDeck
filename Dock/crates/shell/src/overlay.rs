@@ -109,6 +109,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         w if centred(st, w) => views::start::middle(st, ctx, s),
         What::StartFolder(_) => p.from.center(s.0, s.1),
         What::Note | What::ChatHint(_) => p.from,
+        What::Menu(Menu::Power | Menu::ConfirmPower(..) | Menu::PowerError) => layout::launcher_power(st, ctx, p.from, s),
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         What::Widget(Island::Tray | Island::Network | Island::Status) | What::Quick(Quick::Bluetooth | Quick::Sound) => layout::above(st, ctx, p.from, s, 8.0),
         // Magnified apps reach above the bar.

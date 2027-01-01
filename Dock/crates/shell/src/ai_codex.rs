@@ -2,7 +2,7 @@
 //! history index. Never fetch messages, titles, errors, tool input or raw IDs.
 //! A missing index or a schema change disables this signal without fallback
 //! to reading session files. An approval cannot be inferred from "inProgress".
-use super::ai::{enabled, Status};
+use super::ai::{generation, Provider, Status};
 use super::local_quota::{local_dir, plain};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::windows::fs::MetadataExt;
@@ -113,11 +113,13 @@ pub(crate) fn watch(send: impl Fn(Status) + Send + 'static) {
     let _ = thread::Builder::new().name("codex-status".into()).spawn(move || {
         let mut previous = None;
         loop {
-            let current = enabled().then(poll).flatten();
-            if let (Some(old), Some(now)) = (&previous, &current) {
-                for event in now.changes(old) {
-                    if enabled() {
-                        send(event);
+            let current = generation(Provider::Codex).and_then(|epoch| poll().map(|snapshot| (epoch, snapshot)));
+            if let (Some((prev, old)), Some((epoch, now))) = (&previous, &current) {
+                if prev == epoch {
+                    for event in now.changes(old) {
+                        if generation(Provider::Codex) == Some(*epoch) {
+                            send(event);
+                        }
                     }
                 }
             }

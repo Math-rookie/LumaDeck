@@ -1,15 +1,22 @@
 //! All producers send exactly two small enums. Neither IPC nor the queue has a
 //! field for a title, prompt, reply, file name, error details or session id.
 use crate::{chat_hint::Flash, state::State, win};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+// Each local sampler must forget its prior observation after *any* switch,
+// even when the switch was off and back on between two polling cycles.
+// A single writer (the UI thread) toggles parity; odd generations are on.
+static SAMPLERS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+fn set_sampler(channel: &AtomicU32, active: bool) {
+    if channel.load(Ordering::Relaxed) & 1 != u32::from(active) {
+        channel.fetch_add(1, Ordering::Relaxed);
+    }
 }
-pub fn enable(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+pub(super) fn generation(provider: Provider) -> Option<u32> {
+    let n = SAMPLERS[provider as usize].load(Ordering::Relaxed);
+    (n & 1 == 1).then_some(n)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -28,6 +35,56 @@ pub enum Status {
 }
 const PROVIDERS: [Provider; 4] = [Provider::Codex, Provider::Antigravity, Provider::DeepSeek, Provider::Gemini];
 const STATES: [Status; 4] = [Status::Completed, Status::Approval, Status::Failed, Status::Clear];
+
+const IDS: [&str; 4] = ["codex", "antigravity", "deepseek", "gemini"];
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Options {
+    disabled: Vec<String>,
+    disconnected: Vec<String>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Channels([bool; 4]);
+
+impl Channels {
+    fn parse(bytes: &[u8]) -> Self {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let Ok(p) = serde_json::from_slice::<Options>(bytes) else { return Self([true; 4]) };
+        Self(IDS.map(|id| p.disabled.iter().chain(&p.disconnected).any(|v| v == id)))
+    }
+    fn read() -> Self {
+        use std::{
+            fs::OpenOptions,
+            io::{ErrorKind, Read},
+            os::windows::fs::OpenOptionsExt,
+        };
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        const MAX: u64 = 64 * 1024;
+        let dir = smooth_platform::util::data_dir();
+        let fail_closed = Self([true; 4]);
+        if !crate::local_quota::local_dir(&dir) {
+            return fail_closed;
+        }
+        let file = match OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(dir.join("ai-reminders.json")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            _ => return fail_closed,
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file() && crate::local_quota::plain(&m) && m.len() <= MAX) {
+            return fail_closed;
+        }
+        let mut bytes = Vec::new();
+        if file.take(MAX + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX {
+            return fail_closed;
+        }
+        Self::parse(&bytes)
+    }
+    fn allows(self, p: Provider) -> bool {
+        !self.0[p as usize]
+    }
+}
 
 impl Provider {
     pub fn name(self) -> &'static str {
@@ -67,7 +124,7 @@ pub struct Event {
 }
 impl Event {
     pub fn parse(provider: &str, status: &str) -> Option<Self> {
-        let p = ["codex", "antigravity", "deepseek", "gemini"].iter().position(|&s| s == provider)?;
+        let p = IDS.iter().position(|&s| s == provider)?;
         let s = ["completed", "approval", "failed", "clear"].iter().position(|&s| s == status)?;
         Self::decode(p, s as isize)
     }
@@ -109,7 +166,7 @@ struct Stop {
     root_conversation_id: Option<String>,
 }
 fn antigravity_stop(input: impl std::io::Read) -> Option<Status> {
-    use std::io::{BufReader, Read};
+    use std::io::BufReader;
     let s: Stop = serde_json::from_reader(BufReader::new(input.take(1024 * 1024))).ok()?;
     if s.root_conversation_id.as_ref().is_some_and(|root| !root.is_empty() && Some(root) != s.conversation_id.as_ref()) {
         return None;
@@ -126,7 +183,8 @@ pub fn command(args: &[std::ffi::OsString]) -> Option<i32> {
     use std::io::Write;
     let arg = |i: usize| args.get(i).and_then(|s| s.to_str()).unwrap_or("");
     let hook = arg(0) == "--ai-hook";
-    if !hook && arg(0) != "--ai-event" {
+    let preview = arg(0) == "--ai-test";
+    if !hook && !preview && arg(0) != "--ai-event" {
         return None;
     }
     if args.len() != 3 {
@@ -137,11 +195,14 @@ pub fn command(args: &[std::ffi::OsString]) -> Option<i32> {
         antigravity_stop(std::io::stdin().lock()).map(|status| Event { provider: Provider::Antigravity, status })
     } else {
         let Some(e) = Event::parse(arg(1), arg(2)) else { return Some(2) };
+        if preview && e.status == Status::Clear {
+            return Some(2);
+        }
         Some(e)
     };
     // A missing or closed Dock must never launch a new instance, claim
     // foreground rights, block a provider, or change any approval decision.
-    let sent = event.is_some_and(win::send_ai);
+    let sent = event.is_some_and(|e| win::send_ai(e, preview));
     if hook {
         let _ = std::io::stdout().lock().write_all(if stop { b"{\"decision\":\"stop\"}\n" } else { b"{}\n" });
     }
@@ -153,6 +214,7 @@ pub struct Notice {
     pub event: Event,
     pub target: Option<Flash>,
     pub serial: u32,
+    pub preview: bool,
 }
 
 struct Entry {
@@ -162,15 +224,58 @@ struct Entry {
 }
 #[derive(Default)]
 pub struct Inbox {
+    channels: Channels,
+    preview: Option<(Notice, Instant)>,
     entries: std::collections::VecDeque<Entry>,
     displayed: Option<Instant>,
     last: [Option<(Status, Instant)>; 4],
     serial: u32,
 }
 impl Inbox {
+    pub fn reload(&mut self) -> bool {
+        self.configure(Channels::read())
+    }
+    fn configure(&mut self, channels: Channels) -> bool {
+        if self.channels == channels {
+            return false;
+        }
+        self.channels = channels;
+        if self.entries.front().is_some_and(|e| !channels.allows(e.notice.event.provider)) {
+            self.displayed = None;
+        }
+        self.entries.retain(|e| channels.allows(e.notice.event.provider));
+        for p in PROVIDERS {
+            if !channels.allows(p) {
+                self.last[p as usize] = None;
+            }
+        }
+        true
+    }
+    pub fn set_sampling(&self, active: bool) {
+        for p in [Provider::Codex, Provider::Gemini] {
+            set_sampler(&SAMPLERS[p as usize], active && self.channels.allows(p));
+        }
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.preview = None;
+        self.displayed = None;
+        self.last = [None; 4];
+    }
+    // A brief test is only a preview. It cannot bind to a real window,
+    // participate in deduplication or displace an outstanding task.
+    pub fn preview(&mut self, event: Event, st: &State, now: Instant) -> bool {
+        if !st.cfg.bar.badges || event.status == Status::Clear {
+            return false;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.preview = Some((Notice { event, target: None, serial: self.serial, preview: true }, now + Duration::from_secs(5)));
+        true
+    }
+
     pub fn receive(&mut self, event: Event, st: &State, now: Instant) -> bool {
         let provider = event.provider;
-        if !st.cfg.bar.badges || event.muted(st) {
+        if !st.cfg.bar.badges || !self.channels.allows(provider) || event.muted(st) {
             return false;
         }
         let last = &mut self.last[provider as usize];
@@ -184,12 +289,19 @@ impl Inbox {
         self.entries.retain(|e| e.notice.event.provider != provider);
         if event.status != Status::Clear {
             self.serial = self.serial.wrapping_add(1);
-            let notice = Notice { event, target: event.target(st), serial: self.serial };
+            let notice = Notice { event, target: event.target(st), serial: self.serial, preview: false };
             self.entries.push_back(Entry { notice, arrived: now, left: Duration::from_secs(if event.status == Status::Approval { 8 } else { 5 }) });
         }
         true
     }
     pub fn dismiss(&mut self, n: Notice) -> bool {
+        if n.preview {
+            if self.entries.is_empty() && self.preview.is_some_and(|(current, _)| current == n) {
+                self.preview = None;
+                return true;
+            }
+            return false;
+        }
         if !self.entries.front().is_some_and(|e| e.notice == n) {
             return false;
         }
@@ -200,23 +312,100 @@ impl Inbox {
     // Only visible time counts. Old items silently expire after five minutes.
     pub fn next(&mut self, st: &State, now: Instant) -> Option<Notice> {
         if !st.cfg.bar.badges {
-            *self = Self::default();
+            self.clear();
             return None;
         }
         if let (Some(e), Some(t)) = (self.entries.front_mut(), self.displayed.take()) {
             e.left = e.left.saturating_sub(now.saturating_duration_since(t));
         }
         self.entries.retain(|e| !e.left.is_zero() && now.saturating_duration_since(e.arrived) < Duration::from_secs(300) && !e.notice.event.muted(st));
-        self.entries.front().map(|e| e.notice)
+        self.preview = self.preview.filter(|&(_, end)| now < end);
+        self.entries.front().map(|e| e.notice).or_else(|| self.preview.map(|(n, _)| n))
     }
     pub fn visible(&mut self, now: Instant) {
-        self.displayed = Some(now);
+        self.displayed = (!self.entries.is_empty()).then_some(now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn luma_ai_switches_are_independent_and_flush_only_their_source() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.bar.badges = true;
+        let at = Instant::now();
+        let codex = Event::parse("codex", "failed").unwrap();
+        let ag = Event::parse("antigravity", "completed").unwrap();
+        let gemini = Event::parse("gemini", "approval").unwrap();
+        let mut inbox = Inbox::default();
+        assert!(!inbox.configure(Channels::parse(b"\xef\xbb\xbf{}")));
+        for e in [codex, ag, gemini] {
+            assert!(inbox.receive(e, &st, at));
+        }
+        let config = Channels::parse(br#"{"disabled":["codex"],"disconnected":["gemini"]}"#);
+        assert!(inbox.configure(config));
+        assert!(!inbox.configure(config));
+        assert_eq!(inbox.next(&st, at).unwrap().event, ag);
+        st.cfg.bar.badges = false;
+        assert!(inbox.next(&st, at).is_none());
+        st.cfg.bar.badges = true;
+        for e in [codex, gemini] {
+            assert!(!inbox.receive(e, &st, at));
+        }
+        assert!(inbox.configure(Channels::default()));
+        assert!(inbox.next(&st, at).is_none());
+        assert!(inbox.receive(codex, &st, at));
+        assert!(inbox.configure(Channels::parse(br#"{"disabled":false}"#)));
+        assert!(inbox.next(&st, at).is_none());
+        assert!(!inbox.receive(ag, &st, at));
+    }
+
+    #[test]
+    fn luma_ai_sampler_resets_its_baseline_even_between_polls() {
+        let counter = AtomicU32::new(0);
+        set_sampler(&counter, true);
+        set_sampler(&counter, true);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        set_sampler(&counter, false);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        set_sampler(&counter, true);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn luma_ai_test_has_no_target_and_never_replaces_real_notices() {
+        assert_eq!(command(&["--ai-test".into(), "codex".into(), "clear".into()]), Some(2));
+        let mut st = crate::ui::tests::state();
+        st.wins.push(smooth_platform::wins::Win { hwnd: 1, pid: 20, title: String::new(), aumid: String::new(), exe: "Codex.exe".into(), monitor: 1, minimized: false });
+        st.owner.insert(1, "codex".into());
+        let at = Instant::now();
+        let event = Event::parse("codex", "completed").unwrap();
+        let mut inbox = Inbox::default();
+        inbox.configure(Channels::parse(br#"{"disconnected":["codex"]}"#));
+        st.cfg.bar.badges = false;
+        assert!(!inbox.preview(event, &st, at));
+        st.cfg.bar.badges = true;
+        assert!(!inbox.preview(Event { status: Status::Clear, ..event }, &st, at));
+        assert!(inbox.preview(event, &st, at));
+        let test = inbox.next(&st, at).unwrap();
+        assert!(test.preview && test.target.is_none());
+        inbox.configure(Channels::default());
+        assert!(inbox.receive(event, &st, at));
+        assert!(!inbox.dismiss(test));
+        let real = inbox.next(&st, at).unwrap();
+        assert!(!real.preview && real.target.is_some());
+        assert!(inbox.preview(event, &st, at));
+        assert_eq!(inbox.next(&st, at), Some(real));
+        assert!(inbox.dismiss(real));
+        assert!(inbox.next(&st, at).unwrap().preview);
+        assert!(inbox.next(&st, at + Duration::from_secs(5)).is_none());
+        assert!(inbox.preview(event, &st, at));
+        let test = inbox.next(&st, at).unwrap();
+        assert!(inbox.dismiss(test));
+        assert!(inbox.next(&st, at).is_none());
+    }
+
     #[test]
     fn luma_ai_allowlist_and_status_only() {
         for p in PROVIDERS {

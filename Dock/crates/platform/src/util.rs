@@ -647,26 +647,38 @@ pub mod session {
 
     const HIBERFILE_REDUCED: u8 = 1;
 
-    pub fn lock() {
-        unsafe {
-            let _ = LockWorkStation();
-        }
+    pub fn lock() -> bool {
+        unsafe { LockWorkStation().is_ok() }
     }
     pub fn sign_out() {
         unsafe {
             let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
         }
     }
-    fn allow() -> Result<()> {
+    // Enable the session privilege only for the duration of the request.
+    struct SessionPrivilege(HANDLE, TOKEN_PRIVILEGES);
+    impl Drop for SessionPrivilege {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AdjustTokenPrivileges(self.0, false, Some(&self.1), 0, None, None);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    fn allow() -> Result<SessionPrivilege> {
         unsafe {
-            let mut t = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
             let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
             LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
             p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
-            let _ = CloseHandle(t);
-            r
+            let mut t = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
+            let mut guard = SessionPrivilege(t, TOKEN_PRIVILEGES::default());
+            let mut len = 0;
+            AdjustTokenPrivileges(t, false, Some(&p), size_of::<TOKEN_PRIVILEGES>() as u32, Some(&mut guard.1), Some(&mut len))?;
+            if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                return Err(Error::from_thread());
+            }
+            Ok(guard)
         }
     }
     /// Whether the computer sleeps in Modern Standby. Such a one refuses to be suspended: it sleeps as soon as its screens
@@ -675,25 +687,26 @@ pub mod session {
         let mut can = SYSTEM_POWER_CAPABILITIES::default();
         unsafe { GetPwrCapabilities(&mut can) && can.AoAc && !can.SystemS3 }
     }
-    pub fn sleep() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe {
-            if !modern_standby() {
-                SetSuspendState(false, false, false);
-                return;
-            }
-            // The hand is still on the mouse, and moving it would switch the screens on again.
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            // Any window that leaves the answer to Windows will do.
-            if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) {
-                SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_MONITORPOWER as usize)), Some(LPARAM(2)));
-                let _ = DestroyWindow(h);
-            }
-        });
+    pub fn sleep() -> bool {
+        if !modern_standby() {
+            let Ok(_guard) = allow() else { return false };
+            return unsafe { SetSuspendState(false, false, false) };
+        }
+        std::thread::Builder::new()
+            .spawn(|| unsafe {
+                // The hand is still on the mouse, and moving it would switch the screens on again.
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                // Any window that leaves the answer to Windows will do.
+                if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) {
+                    SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_MONITORPOWER as usize)), Some(LPARAM(2)));
+                    let _ = DestroyWindow(h);
+                }
+            })
+            .is_ok()
     }
-    pub fn hibernate() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(true, false, false) });
+    pub fn hibernate() -> bool {
+        let Ok(_guard) = allow() else { return false };
+        unsafe { SetSuspendState(true, false, false) }
     }
     /// Whether Windows can do it, and nobody has taken it out of the power menu of Windows.
     pub fn can_hibernate() -> bool {
@@ -703,19 +716,13 @@ pub mod session {
         let able = unsafe { GetPwrCapabilities(&mut c) } && c.SystemS4 && c.HiberFilePresent && c.HiberFileType != HIBERFILE_REDUCED;
         able && super::reg_u32(super::HKEY_LOCAL_MACHINE, MENU, "ShowHibernateOption") != Some(0)
     }
-    /// With `recovery`, Windows shows its recovery options before it starts again.
-    pub fn restart(recovery: bool) {
-        let _ = allow();
-        let how = EWX_REBOOT | EWX_RESTARTAPPS;
-        unsafe {
-            let _ = ExitWindowsEx(if recovery { how | EWX_BOOTOPTIONS } else { how }, SHTDN_REASON_FLAG_PLANNED);
-        }
+    pub fn restart() -> bool {
+        let Ok(_guard) = allow() else { return false };
+        unsafe { ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED).is_ok() }
     }
-    pub fn shut_down() {
-        let _ = allow();
-        unsafe {
-            let _ = ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED);
-        }
+    pub fn shut_down() -> bool {
+        let Ok(_guard) = allow() else { return false };
+        unsafe { ExitWindowsEx(EWX_POWEROFF | EWX_HYBRID_SHUTDOWN, SHTDN_REASON_FLAG_PLANNED).is_ok() }
     }
 }
 

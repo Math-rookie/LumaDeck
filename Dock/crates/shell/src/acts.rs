@@ -176,6 +176,10 @@ impl App {
         if matches!(a, Act::CloseWindow(_) | Act::CloseGroup(_)) {
             return self.request_close(a, at);
         }
+        // Validate the source before the generic handler discards the current menu.
+        if matches!(a, Act::Open(What::Menu(Menu::Power)) | Act::Session(_) | Act::ConfirmSession(..)) {
+            return self.power_action(a, at);
+        }
         // A menu is gone once something was chosen from it.
         let chosen = at.slot == Slot::Menu;
         if chosen {
@@ -196,7 +200,8 @@ impl App {
                 }
                 self.dirty |= topic::TRAY;
                 if let Some(target) = n.target.filter(|target| {
-                    !self.quick_fixture()
+                    !n.preview
+                        && !self.quick_fixture()
                         && Some(*target) == n.event.target(&self.st)
                         && self.screen(at.monitor).is_some_and(|s| s.m.primary && !s.edge_blocked())
                         && target.live()

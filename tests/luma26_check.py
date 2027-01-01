@@ -1,5 +1,6 @@
-"""Validate LumaDeck 0.2.13 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.15 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots.
+Pass --ai-panel-only after the exe path to exercise the WPF page in an isolated profile.
 Pass --close-only after the exe path to run the window-close checks separately."""
 from ctypes import *
 from ctypes.wintypes import *
@@ -134,7 +135,8 @@ def stopped():
 # All physical positions below use screen coordinates. Region data and injected
 # mouse messages alone use coordinates relative to the current input window.
 getdata=api(gdi,'GetRegionData',DWORD,HANDLE,DWORD,LPVOID)
-rows={'settings':24, 'launcher':58, 'home':92, 'immersion':126, 'split':169, 'top':203, 'dock':237, 'merged':271, 'quit':314}
+# Installed Dock menu: five 34 DIP rows, two 9 DIP dividers and 7 DIP at each end.
+rows={'settings':24, 'launcher':58, 'home':92, 'immersion':135, 'quit':178}
 mid=(getsys(0)//2,getsys(1)//2)
 
 def post(w,msg,wp,lp,key='input'):
@@ -224,9 +226,9 @@ class Shape:
         for y,b in col:
             if y<=bottom<=b:
                 bottom=b
-        if not 329*self.k<=bottom-top<=423*self.k:
+        if abs(bottom-top-202*self.k)>1:
             return None
-        return (x,bottom-round(338*self.k) if upper else top)
+        return (x,bottom-round(202*self.k) if upper else top)
 
 def inspect(hidden=False):
     ws=own()
@@ -915,6 +917,64 @@ def check_immersion(s):
                 ai(provider,'clear')
                 wait_edge('AI clear '+provider+' '+state)
         assert fixture('focus-stop')==handle
+    def ai_controls():
+        # Only the isolated test copy is allowed to write reminder switches.
+        require_fixture()
+        assert fixture('focus-start')==handle
+        assert cfg.parent.resolve()==folder.resolve()/'LumaDeck.data'
+        before=cfg.read_bytes()
+        switches=cfg.parent/'ai-reminders.json'
+        assert not switches.exists()
+        def change(disabled,disconnected):
+            require_fixture()
+            pending=switches.with_suffix('.pending')
+            with pending.open('x',encoding='utf8') as stream:
+                json.dump(dict(disabled=disabled,disconnected=disconnected),stream)
+            pending.replace(switches)
+            # Always change the source of a visible approval. Its early
+            # removal acknowledges the hot reload without sleeping for it.
+            observe('AI controls dismiss newly blocked source',edge,3,hidden=True,stable=.45)
+        def suppressed(provider):
+            ai(provider,'failed')
+            # Do not allow a false pass by waiting out the 5 s notice.
+            observe('AI controls suppress '+provider,edge,2,hidden=True,stable=.8)
+        ai('codex','approval')
+        hint('AI before muting Codex',(270,))
+        change(['codex'],['gemini'])
+        suppressed('codex')
+        suppressed('gemini')
+        assert run('--ai-test codex clear')==2
+        assert run('--ai-test example completed')==2
+        assert run('--ai-test gemini invalid')==2
+        for provider,state in [('codex','approval'),('gemini','failed'),('deepseek','completed')]:
+            require_fixture()
+            assert run('--ai-test '+provider+' '+state)==0
+            v=hint('AI preview '+provider+' '+state,(270,),3)
+            if provider=='deepseek':
+                ai(provider,'clear')
+                v=hint('Real clear cannot erase test preview',(270,),2)
+            x,y,r,b=v.bands[0]
+            v.click((x+r)//2,(y+b)//2)
+            observe('AI preview click dismisses without activation',edge,2,hidden=True,stable=.35)
+            assert not receipt.exists()
+        ai('antigravity','approval')
+        hint('AI unaffected source still works',(270,))
+        change(['antigravity'],['gemini'])
+        ai('codex','approval')
+        hint('AI unmuted Codex',(270,))
+        change([],['codex'])
+        suppressed('codex')
+        ai('gemini','approval')
+        hint('AI reconnected Gemini',(270,))
+        change(['gemini'],[])
+        ai('codex','approval')
+        hint('AI reconnected Codex',(270,))
+        ai('codex','clear')
+        observe('AI controls clear final notice',edge,3,hidden=True)
+        switches.unlink()
+        assert fixture('focus-stop')==handle
+        assert cfg.read_bytes()==before,'AI switch edit affected main Dock preferences'
+        log('PASS: AI controls hot reload, mute, disconnect, resume, isolated test notices, invalid test rejection, unchanged focus and Dock settings')
     def chat_while_hidden():
         assert fixture('focus-start')==handle
         started=chat('wechat')
@@ -978,6 +1038,7 @@ def check_immersion(s):
         assert fixture('maximized')==handle
         wait_edge('maximized with default flush margins: full-width 2 px edge only')
         ai_hidden()
+        ai_controls()
         chat_while_hidden()
         set_gap(0,3)
         wait_edge('maximized with 3 DIP margins: full-width 2 px edge only')
@@ -1073,6 +1134,45 @@ try:
     log('Private desktop, no switch. SHA256',sha256(exe.read_bytes()).hexdigest())
     run('',True,fixture=True,chat_fixture=True)
     s=observe('WPF line and only Dock',lambda z:z.layout('dock') and config_mode()=='split' and len(islands())==1,9)
+    if '--ai-panel-only' in sys.argv[2:]:
+        import json
+        fake=cfg.parent/'ai-fixture'
+        for rel in ['.codex/thread_history_1.sqlite','.local/bin/agy.exe','AppData/Local/Google/Gemini/app-1.29.3/Gemini.exe']:
+            path=fake/rel
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text('inert',encoding='utf8')
+        (cfg.parent/'ai-reminders.json').write_text('{"disconnected":["gemini"]}',encoding='utf8')
+        assert run('') == 0
+        def settings_windows():
+            result=[]
+            for pid,hwnd,box in island_frames():
+                title=create_unicode_buffer(128)
+                gettext(hwnd,title,len(title))
+                if title.value=='LumaDeck 设置': result.append((pid,hwnd))
+            return result
+        until=time.monotonic()+10
+        while not settings_windows() and time.monotonic()<until: time.sleep(.12)
+        assert len(settings_windows())==1
+        pid,hwnd=settings_windows()[0]
+        ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        task=base/'AiReminderChecks'/'Window.ps1'
+        cmd=f'"{ps}" -NoProfile -NonInteractive -WindowStyle Hidden -File "{task}" {hwnd} {pid} "{folder}"'
+        info=PI()
+        if not spawn(str(ps),create_unicode_buffer(cmd),None,None,False,0,None,str(folder),byref(si),byref(info)):raise WinError(get_last_error())
+        release(info.thread)
+        try:
+            assert wait(info.proc,85000)==0
+            out=folder/'ai-ui.log'
+            if out.exists():log(out.read_text('utf-8-sig'))
+            code=DWORD()
+            assert exitcode(info.proc,byref(code))
+            assert code.value==0,code.value
+            assert 'PASS:' in out.read_text('utf-8-sig')
+            assert 'LumaDeck.exe' in (fake/'.codex/hooks.json').read_text('utf-8-sig')
+            assert not json.loads((fake/'.gemini/config/hooks.json').read_text('utf-8-sig'))
+            assert not (cfg.parent/'Island/crash.log').exists()
+        finally:release(info.proc)
+        raise SystemExit(0)
     top=islands()[0]
     log('WPF PID, frame',top)
     assert top[1][1]==0 and s.bands[-1][3]==getsys(1)-round(64*s.k)
@@ -1198,17 +1298,93 @@ try:
         panel.click(*anchor)
         return observe('close launcher at same anchor ('+mode+')',
                        lambda v:v.layout('dock') and config_mode()==mode and len(islands())==int(mode=='split'),5)
+    def check_power(z):
+        # No live desktop, global input, shutdown command or real application.
+        # The menu handler itself must identify this private fixture before
+        # even the first row may be clicked. The fixture writes a receipt in
+        # place of dispatching a Windows session action.
+        receipt=cfg.parent/'power-fixture.txt'
+        assert not receipt.exists() and not (folder/'LumaGuard.exe').exists()
+        def state():
+            try:return receipt.read_text('utf8')
+            except OSError:return ''
+        def stage(expected):
+            return observe('launcher power '+expected,lambda v:state()==expected,4,stable=.45)
+        def open_menu(panel):
+            x,y,r,b=next(box for box in panel.bands if abs((box[2]-box[0])/panel.k-640)<4 and box[3]-box[1]>140*panel.k)
+            receipt.unlink(missing_ok=True)
+            panel.click(r-round(42*panel.k),y+round(42*panel.k))
+            opened=observe('power menu on private launcher',lambda v:state() in ('open 0','open 1'),4,stable=.48)
+            count=int(state()[-1])
+            def pos(height,offset):
+                k=opened.k
+                # Measure the actual popup edge. A reserved taskbar or keyboard
+                # reduces the host work area even on the same display.
+                x=r-round(105*k)
+                shape=inspect()
+                top=min(t for l,t,h,btm in shape.boxes if l<=x<h)
+                if top<y:
+                    assert abs(top-(y+(12-height)*k))<=2, (top,y,height)
+                else:
+                    top=y+round(72*k)
+                return x,top+round(offset*k)
+            return opened,count,pos
+        def pick(panel,action):
+            menu,count,pos=open_menu(panel)
+            assert state()=='open '+str(count)
+            offset={'Lock':24,'Sleep':58,'Hibernate':92,'Restart':101+34*count,'ShutDown':135+34*count}[action]
+            menu.click(*pos(159+count*34,offset))
+            return pos
+        # First check return to exactly this launcher on Esc and explicit Cancel.
+        anchor=launcher(z)
+        z.click(*anchor)
+        panel=observe('launcher for power actions',pinned_panel)
+        menu,count,pos=open_menu(panel)
+        post(menu.w,0x0100,0x1b,1)
+        panel=observe('Esc dismisses power menu only',pinned_panel)
+        for name in ['ShutDown','Restart']:
+            pos=pick(panel,name)
+            question=stage('Ask('+name+')')
+            if name=='ShutDown':
+                question.click(*pos(147,89)) # Cancel, first focusable row
+            else:
+                post(question.w,0x0100,0x1b,1)
+            panel=observe('cancel '+name,lambda v:pinned_panel(v) and state()=='Ask('+name+')')
+        for action in ['Restart','ShutDown','Lock','Sleep']+(['Hibernate'] if count else []):
+            pos=pick(panel,action)
+            if action in ('Restart','ShutDown'):
+                question=stage('Ask('+action+')')
+                question.click(*pos(147,123))
+            z=stage('Execute('+action+')')
+            z=observe('simulated '+action+' closes launcher',lambda v:v.layout('dock'))
+            if action!=('Hibernate' if count else 'Sleep'):
+                z.click(*launcher(z))
+                panel=observe('reopen launcher for power',pinned_panel)
+        receipt.unlink()
+        log('PASS: launcher power, private session substitutes, two distinct confirmation prompts, Esc and cancel, hibernate offered',bool(count))
+        return z
+    s=check_power(s)
+    if '--power-only' in sys.argv[2:]:
+        s=check_launcher(s,search=True)
+        choose(s,'launcher')
+        panel=observe('five-item Dock menu opens launcher',pinned_panel)
+        panel.click(*launcher(panel))
+        s=observe('back from launcher',lambda z:z.layout('dock'))
+        log('PASS: compact Dock menu, launcher and search')
+        sys.exit(0)
     s=check_launcher(s,search=True)
     log('Imported start tiles at sample',len(tomllib.loads(cfg.read_text('utf8'))['bar'].get('start_pins',[])))
     def home_rect(z):
         return next(((x,y,r,b) for x,y,r,b in z.bands if abs((r-x)/z.k-456)<3 and (b-y)>200*z.k),None)
-    # This private instance alone receives input. Open the same page from both menus.
-    for entry in ('launcher', 'status'):
-        choose(s,'home',launcher(s) if entry=='launcher' else None)
-        home=observe('Home from '+entry+' context menu',home_rect,6)
+    def check_home_menu(z,mode,entry='status'):
+        choose(z,'home',launcher(z,mode) if entry=='launcher' else None)
+        home=observe('Home from '+mode+' '+entry+' context menu',home_rect,6)
         left,up,right,down=home_rect(home)
         home.click(right-round(36*home.k),up+round(43*home.k))
-        s=observe('close Home from '+entry,lambda z:z.layout('dock') and len(islands())==1,5)
+        return observe('close Home from '+entry,lambda v:v.layout('dock') and config_mode()==mode and len(islands())==int(mode=='split'),5)
+    # This private instance alone receives input. Open the same page from both menus.
+    for entry in ('launcher', 'status'):
+        s=check_home_menu(s,'split',entry)
     def trial_tray(z):
         status,_,yy=capsules(z)
         return status+round(22*z.k),yy
@@ -1323,10 +1499,13 @@ try:
     option('classic_island','false','true')
     s=observe('line again',lambda z:z.layout('dock') and len(islands())==1,5)
     capsule_regions(s,'split','Split WPF restored')
-    choose(s,'dock')
+    # Layout now belongs to Settings alone. Exercise the same live configuration
+    # changes in this private copy and keep checking the resulting hit regions.
+    option('fusion','"split"','"dock"')
     s=idle('dock')
     capsule_regions(s,'dock','Dock only')
-    choose(s,'merged')
+    s=check_home_menu(s,'dock')
+    option('fusion','"dock"','"merged"')
     s=idle('merged')
     spans,yy=capsule_regions(s,'merged','Merged')
     # Home sits immediately before the launcher in the merged capsule.
@@ -1336,7 +1515,8 @@ try:
     home.click(right-round(36*home.k),up+round(43*home.k))
     s=idle('merged')
     s=check_launcher(s,'merged')
-    choose(s,'split')
+    s=check_home_menu(s,'merged')
+    option('fusion','"merged"','"split"')
     s=observe('split again',lambda z:z.layout('dock') and len(islands())==1 and config_mode()=='split',5)
     capsule_regions(s,'split','Split restored')
 

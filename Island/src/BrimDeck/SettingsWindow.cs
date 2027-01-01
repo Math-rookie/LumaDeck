@@ -32,6 +32,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
     internal const int MonitorSettingsPage = 2;
     internal const int UsageSettingsPage = 4;
     internal const int PricingSettingsPage = 5;
+    internal const int AiReminderPage = 12;
     internal const int GeneralPage = 6;
     internal const int IslandPage = 0;
     private const int SizePage = 1, InteractionSettingsPage = 3;
@@ -42,8 +43,8 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
     };
     private static readonly string[] _pages =
         ["灵动岛外观", "面板尺寸", "系统监控", "展开与收起", "AI 用量", "模型价格",
-         "常规", "Dock 外观", "底部 Dock", "应用与窗口", "日历与专注", "启动台"];
-    private static readonly int[] PageOrder = [GeneralPage, 7, 8, IslandPage, 9, 11, MonitorSettingsPage, UsageSettingsPage, PricingSettingsPage, 10];
+         "常规", "Dock 外观", "底部 Dock", "应用与窗口", "日历与专注", "启动台", "AI 消息提醒"];
+    private static readonly int[] PageOrder = [GeneralPage, 7, 8, IslandPage, 9, 11, MonitorSettingsPage, UsageSettingsPage, AiReminderPage, PricingSettingsPage, 10];
     private readonly (Button Button, Path Icon, TextBlock Label)[] _navigationItems = new (Button, Path, TextBlock)[_pages.Length];
     private int _page;
     public FrameworkElement RootVisual { get; private set; } = null!;
@@ -299,7 +300,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         }
         _content.Children.Add(styles);
     }
-    private FrameworkElement LiteOptions<T>(string title, T current, (T value, string label)[] choices, Action<T> apply)
+    private FrameworkElement LiteOptions<T>(string title, T current, (T value, string label)[] choices, Action<T> apply, TextBlock? subtitle = null)
     {
         var options = new UniformGrid { Columns = choices.Length, Width = Math.Min(336, choices.Length * (Math.Max(2, choices.Max(v => v.label.Length)) * 13 + 26)) };
         foreach (var (value, label) in choices)
@@ -310,7 +311,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
             option.Checked += (_, _) => apply(value);
             options.Children.Add(option);
         }
-        return Row(title, SegmentBorder(options));
+        return Row(title, SegmentBorder(options), subtitle);
     }
     // Pair the stock number box with the same slider used for panel dimensions.
     private FrameworkElement Adjustment(string title, double value, double min, double max,
@@ -537,6 +538,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
     {
         RememberFocus();
         double keep = page == _page ? Math.Max(_scroll.VerticalOffset, _keptOffset) : 0; _keptOffset = 0;
+        if (page != AiReminderPage) _aiReport = null;
         _page = page;
 
         _content.Children.Clear();
@@ -553,6 +555,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         if (NavPage(page) == IslandPage) IslandTabs(page);
         switch (page)
         {
+            case AiReminderPage: AiSettings(); break;
             case >= GeneralPage: DockPage(page); break;
             case IslandPage: AppearancePage(); break;
             case 1: DimensionsPage(); break;
@@ -598,6 +601,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         2 => "M 1,9 H 4 L 6,4 L 9,13 L 11,7 L 12,9 H 15",
         3 => "M 3,6 L 8,1 L 13,6 M 3,10 L 8,15 L 13,10",
         UsageSettingsPage => "M 2,14 H 14 M 3,11 V 7 M 8,11 V 2 M 13,11 V 5",
+        AiReminderPage => "M 2,11 Q 3.5,10 3.5,7 V 6 A 4.5,4.5 0 0 1 12.5,6 V 7 Q 12.5,10 14,11 V 12 H 2 Z M 6,14 Q 8,16 10,14",
         PricingSettingsPage => "M 1,2 H 15 V 14 H 1 Z M 1,6 H 15 M 1,10 H 15 M 6,2 V 14",
         _ => "M 8,1 A 7,7 0 1 1 7.99,1 M 8,7 V 12 M 8,4 V 4.2"
     },16,16,color);

@@ -639,14 +639,15 @@ impl App {
             a.st.smart_requested = true;
             a.after(Tick::Immersion, 0);
         }
+        a.chat_hint.ai.reload();
         if a.st.installed && !a.immersion.fixture {
-            use crate::ai::{self, Event, Provider};
-            ai::enable(a.st.cfg.bar.badges);
+            use crate::ai::{Event, Provider};
+            a.chat_hint.ai.set_sampling(a.st.cfg.bar.badges);
             crate::ai_codex::watch(|status| {
-                win::send_ai(Event { provider: Provider::Codex, status });
+                win::send_ai(Event { provider: Provider::Codex, status }, false);
             });
             crate::ai_gemini::watch(|status| {
-                win::send_ai(Event { provider: Provider::Gemini, status });
+                win::send_ai(Event { provider: Provider::Gemini, status }, false);
             });
         }
         tray::start_accessible(a.link.post(Msg::Tray));
@@ -860,7 +861,6 @@ impl App {
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
         self.media_keys();
-        crate::ai::enable(self.st.cfg.bar.badges && !self.immersion.fixture && self.st.installed);
         // A hidden status island stops sampling sound and network only.
         if !self.st.cfg.bar.badges {
             self.cancel(Tick::ChatSignals);
@@ -1341,8 +1341,10 @@ impl App {
                 self.screen_time();
                 self.save_now();
             }
-            Ev::Ai(event) => {
-                if self.chat_hint.ai.receive(event, &self.st, Instant::now()) {
+            Ev::Ai(event, preview) => {
+                let now = Instant::now();
+                let changed = if preview { self.chat_hint.ai.preview(event, &self.st, now) } else { self.chat_hint.ai.receive(event, &self.st, now) };
+                if changed {
                     self.dirty |= topic::TRAY;
                     self.aside();
                 }
@@ -3687,8 +3689,9 @@ impl App {
             self.take_keys();
         }
         if was.bar.badges != now.bar.badges {
+            self.chat_hint.ai.set_sampling(now.bar.badges && !self.immersion.fixture && self.st.installed);
             if !now.bar.badges {
-                self.chat_hint.ai = Default::default();
+                self.chat_hint.ai.clear();
                 self.st.attention.clear();
                 self.st.blinking.clear();
             }
@@ -3787,6 +3790,13 @@ impl App {
     /// Take over what somebody else wrote into the settings file, and leave the file as it is. What was changed in the program
     /// and is not written yet comes first.
     fn reread(&mut self) {
+        // The reminder switches are owned by the settings companion. A change
+        // must not invalidate the unrelated Dock config or unsaved edits.
+        if self.chat_hint.ai.reload() {
+            self.chat_hint.ai.set_sampling(self.st.cfg.bar.badges && !self.immersion.fixture && self.st.installed);
+            self.dirty |= topic::TRAY;
+            self.aside();
+        }
         let path = file(CONFIG);
         if self.unsaved.config || written(&path) == self.config_at {
             return;

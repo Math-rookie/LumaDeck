@@ -48,7 +48,7 @@ public sealed partial class SettingsWindow
         try
         {
             var next = JsonSerializer.Deserialize<Snapshot>(json, WireFormat);
-            if (next?.Pages.Length != _pages.Length - GeneralPage || next.Look is null ||
+            if (next?.Pages.Length != AiReminderPage - GeneralPage || next.Look is null ||
                 next.Pages.Where((p, i) => p.Title != _pages[GeneralPage + i]).Any())
             {
                 SaveStatus("底栏与设置组件版本不一致，请重新安装同一版本。", true);
@@ -324,6 +324,7 @@ public sealed partial class SettingsWindow
             (InteractionSettingsPage, "顶部灵动岛 悬停 点击 延迟 右击 滚轮"),
             (MonitorSettingsPage, "进程排行 CPU 内存 温度 网速 实时上传和下载速度 磁盘 存储"),
             (UsageSettingsPage, "Codex Antigravity 反重力 agy CLI OpenCode 同步 额度 实时查询 历史 账号 来源"),
+            (AiReminderPage, "通知 消息提醒 AI 任务完成 等待确认 任务失败 回调 插件 Codex Antigravity 反重力 DeepSeek Harness Gemini 接入 备份"),
             (PricingSettingsPage, "价格 费用 模型 成本 计费")
         })
         {

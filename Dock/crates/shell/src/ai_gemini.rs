@@ -1,7 +1,7 @@
 //! Google Gemini for Windows (Electron). No generic browser, page title,
 //! transcript, notification text, clipboard, renderer IPC or user input.
 //! UIA does exact button matching; only the number of hits crosses back.
-use super::ai::{enabled, Status};
+use super::ai::{generation, Provider, Status};
 use smooth_platform::{util, wins};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, Result};
@@ -192,16 +192,16 @@ impl Turn {
 pub(crate) fn watch(send: impl Fn(Status) + Send + 'static) {
     let Ok(local) = std::env::var("LOCALAPPDATA") else { return };
     let _ = std::thread::Builder::new().name("gemini-buttons".into()).spawn(move || loop {
-        if enabled() {
+        if let Some(epoch) = generation(Provider::Gemini) {
             if let Some(window) = main_window(&local) {
                 // No UIA objects or loaded provider while Gemini is absent.
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
                     if let Ok(reader) = Reader::new() {
                         let mut turn = Turn::default();
                         let mut last = Instant::now();
-                        while enabled() && main_window(&local) == Some(window) {
+                        while generation(Provider::Gemini) == Some(epoch) && main_window(&local) == Some(window) {
                             let Ok(buttons) = reader.sample(window, turn.initial.is_some()) else { break };
-                            if !enabled() || wins::pid(window.0) != window.1 || last.elapsed() > Duration::from_secs(10) {
+                            if generation(Provider::Gemini) != Some(epoch) || wins::pid(window.0) != window.1 || last.elapsed() > Duration::from_secs(10) {
                                 break;
                             }
                             last = Instant::now();

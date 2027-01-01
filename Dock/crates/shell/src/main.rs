@@ -22,6 +22,7 @@ mod local_quota;
 mod notice_clock;
 mod overlay;
 mod pick;
+mod power_menu;
 mod search;
 mod start;
 mod startup;

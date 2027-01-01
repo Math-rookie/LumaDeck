@@ -21,7 +21,7 @@ internal sealed class GoogleCliSignature
         return true;
     }
 
-    private static unsafe bool Verify(FileStream file)
+    internal static unsafe bool Verify(FileStream file, string publisher = "Google LLC")
     {
         // WINTRUST_ACTION_GENERIC_VERIFY_V2. Validate the file and check the publisher on that same signature.
         var action = new Guid("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
@@ -43,7 +43,7 @@ internal sealed class GoogleCliSignature
                 ProviderCert* cert = WTHelperGetProvCertFromChain(signer, 0);
                 if (cert == null || cert->Context == 0) return false;
                 using var leaf = new X509Certificate2(cert->Context);
-                return leaf.GetNameInfo(X509NameType.SimpleName, false) == "Google LLC";
+                return leaf.GetNameInfo(X509NameType.SimpleName, false) == publisher;
             }
             finally
             {

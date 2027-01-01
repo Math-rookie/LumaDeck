@@ -88,7 +88,7 @@ pub enum Ev {
     Ending,
     /// Another instance was started with this request.
     Call(Call),
-    Ai(crate::ai::Event),
+    Ai(crate::ai::Event, bool),
     /// Something dragged over a window, at a point of the desktop; `None` when it leaves.
     Drag(isize, crate::drop::Load, Option<(i32, i32)>),
     /// Let go there: files, or else pictures that are none yet, or else text.
@@ -151,12 +151,13 @@ thread_local! {
 
 pub const WAKE: u32 = WM_APP + 1;
 const AI_EVENT: u32 = WM_APP + 47;
+const AI_PREVIEW: u32 = WM_APP + 48;
 
 /// No COPYDATA or payload pointer. The receiver validates both discriminants.
-pub(crate) fn send_ai(event: crate::ai::Event) -> bool {
+pub(crate) fn send_ai(event: crate::ai::Event, preview: bool) -> bool {
     unsafe {
         let Ok(h) = FindWindowW(HOST, &home()) else { return false };
-        PostMessageW(Some(h), AI_EVENT, WPARAM(event.provider as usize), LPARAM(event.status as isize)).is_ok()
+        PostMessageW(Some(h), if preview { AI_PREVIEW } else { AI_EVENT }, WPARAM(event.provider as usize), LPARAM(event.status as isize)).is_ok()
     }
 }
 /// Callback of the reserved strips.
@@ -378,9 +379,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
                 _ => {}
             },
-            AI_EVENT => {
+            AI_EVENT | AI_PREVIEW => {
                 if let Some(event) = crate::ai::Event::decode(w.0, l.0) {
-                    push(Ev::Ai(event));
+                    push(Ev::Ai(event, m == AI_PREVIEW));
                 }
             }
             WM_QUERYENDSESSION => {

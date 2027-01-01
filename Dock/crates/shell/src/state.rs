@@ -89,6 +89,8 @@ pub enum Menu {
     /// The tools of Windows, as under Win+X.
     System,
     Power,
+    ConfirmPower(Session, Instant),
+    PowerError,
     /// The languages to choose from.
     Language,
     /// The calendars to choose from, for the months and as the second one.
@@ -210,7 +212,6 @@ pub enum Session {
     Lock,
     Sleep,
     Hibernate,
-    SignOut,
     Restart,
     ShutDown,
 }
@@ -346,6 +347,7 @@ pub enum Act {
     Slide(Slide),
     Result(usize),
     Session(Session),
+    ConfirmSession(Session, Instant),
     Wifi(bool),
     RefreshWifi,
     Bluetooth(bool),

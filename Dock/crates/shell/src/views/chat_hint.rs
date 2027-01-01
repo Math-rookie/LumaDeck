@@ -122,14 +122,16 @@ fn ai_item(ui: &mut Ui, n: crate::ai::Notice) {
         ui.p.image_fit(&image, icon, 1.0);
     } else {
         ui.p.circle(icon.cx(), icon.cy(), 11.0, tint);
-        ui.center(glyph, icon, 15.0, 700, if ui.c.dark { rgb(0x152330) } else { Color::WHITE });
+        let (mark, size) = if n.preview { ("测试", 10.0) } else { (glyph, 15.0) };
+        ui.center(mark, icon, size, 700, if ui.c.dark { rgb(0x152330) } else { Color::WHITE });
     }
     let title = ui.fixed(rect(a.x + 40.0, a.y, a.w - 122.0, a.h), a);
     let state = ui.fixed(rect(a.right() - 76.0, a.cy() - 12.0, 66.0, 24.0), a);
     ui.text(name, title, 14.0, 600, ui.c.text);
     ui.p.fill(state, 12.0, tint.alpha(0.12));
     ui.center(message, state, 13.0, 600, tint);
-    ui.spot(a, &format!("{name} · {message}"), 20.0, Act::OpenAi(n));
+    let prefix = if n.preview { "测试 · " } else { "" };
+    ui.spot(a, &format!("{prefix}{name} · {message}"), 20.0, Act::OpenAi(n));
 }
 pub fn draw(ui: &mut Ui, hint: Hint) {
     if let Some(n) = hint.ai {
@@ -175,16 +177,20 @@ mod tests {
         for provider in 0..4 {
             for status in 0..3 {
                 let event = crate::ai::Event::decode(provider, status).unwrap();
-                let n = crate::ai::Notice { event, target: None, serial: 1 };
-                let hint = Hint { ai: Some(n), expanded: true, ..Default::default() };
-                for rtl in [false, true] {
-                    st.rtl = rtl;
-                    let out = easel.draw(&st, screen(1080.0), hint.size(), |ui| draw(ui, hint));
-                    assert_eq!(out.spots.len(), 1);
-                    let spot = &out.spots[0];
-                    assert_eq!(spot.label, format!("{} · {}", event.provider.name(), event.status.label()));
-                    assert!(matches!(spot.act,Act::OpenAi(v) if v==n));
-                    assert!(spot.tip.is_none() && spot.detail.is_empty());
+                for preview in [false, true] {
+                    let n = crate::ai::Notice { event, target: None, serial: 1, preview };
+                    let hint = Hint { ai: Some(n), expanded: true, ..Default::default() };
+                    for rtl in [false, true] {
+                        st.rtl = rtl;
+                        let out = easel.draw(&st, screen(1080.0), hint.size(), |ui| draw(ui, hint));
+                        assert_eq!(out.spots.len(), 1);
+                        let spot = &out.spots[0];
+                        assert_eq!(hint.size(), (270.0, 40.0));
+                        let prefix = if preview { "测试 · " } else { "" };
+                        assert_eq!(spot.label, format!("{prefix}{} · {}", event.provider.name(), event.status.label()));
+                        assert!(matches!(spot.act,Act::OpenAi(v) if v==n));
+                        assert!(spot.tip.is_none() && spot.detail.is_empty());
+                    }
                 }
             }
         }

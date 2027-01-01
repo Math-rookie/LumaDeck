@@ -190,6 +190,15 @@ fn within(ctx: Ctx, r: Rect) -> Rect {
     let near = |at: f32, room: f32| at.clamp(MARGIN, (room - MARGIN).max(MARGIN));
     rect(near(r.x, ctx.w - r.w), near(r.y, ctx.h - r.h), r.w, r.h)
 }
+/// Keep the dropdown attached to the button, including after the second click.
+pub fn launcher_power(st: &State, ctx: Ctx, button: Rect, size: (f32, f32)) -> Rect {
+    let x = if st.rtl { button.x } else { button.right() - size.0 };
+    let below = button.bottom() + 6.0;
+    let above = button.y - 6.0 - size.1;
+    let y = if below + size.1 > ctx.h - strip(st) - MARGIN && above >= MARGIN { above } else { below };
+    within(ctx, rect(x, y, size.0, size.1))
+}
+
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     if !st.cfg.bar.edge.upright() && from.cy() < ctx.h * 0.5 {
         return above(st, ctx, from, size, GAP);

@@ -131,7 +131,13 @@ pub fn draw(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
     let chinese = smooth_core::i18n::language_code() == "zh-cn";
     let hint = if chinese { "搜索本地应用" } else { tr("Search") };
-    ui.field(a.cut_top(48.0), Field::Search, hint, Some(g::SEARCH), 15.0);
+    let mut row = a.cut_top(48.0);
+    let power = row.cut_right(48.0);
+    row.cut_right(10.0);
+    ui.field(row, Field::Search, hint, Some(g::SEARCH), 15.0);
+    let label = if chinese { "电源" } else { tr("Power") };
+    ui.plate(power, 14.0, ui.c.well);
+    ui.icon_button(power, g::POWER, label, Act::Open(What::Menu(Menu::Power))).glow = Some(14.0);
     a.cut_top(12.0);
     if searching(st) {
         return results(ui, a);
@@ -447,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn trial_start_only_has_search_and_the_pinned_grid_without_a_footer() {
+    fn trial_start_search_power_and_pinned_grid_without_a_footer() {
         use crate::ui::tests::{screen, Easel};
         let mut st = state(Config::default());
         st.cfg.for_preview();
@@ -458,14 +464,43 @@ mod tests {
             let size = size(&st, ctx);
             assert_eq!(size.1, height);
             let out = easel.draw(&st, ctx, size, draw);
-            assert_eq!(out.spots.len(), 1);
+            assert_eq!(out.spots.len(), 2);
             assert!(matches!(out.spots[0].act, Act::Field(Field::Search)));
+            assert!(matches!(out.spots[1].act, Act::Open(What::Menu(Menu::Power))));
             let (view, full) = out.body.unwrap();
+            assert_eq!(view.y, 78.0);
             assert_eq!(height - view.bottom(), 18.0);
             assert_eq!(full > view.h, count > 18);
             let grid = easel.draw(&st, ctx, (view.w, full), body);
             assert_eq!(grid.spots.len(), count);
             assert!(grid.spots.iter().all(|s| matches!(s.act, Act::StartTile(Tile::App(_)))));
+        }
+    }
+    #[test]
+    fn luma_start_power_stays_beside_search_across_sizes() {
+        use crate::ui::tests::{screen, Easel};
+        let mut st = state(Config::default());
+        st.cfg.for_preview();
+        let easel = Easel::new();
+        for mode in [StartSize::Small, StartSize::Normal, StartSize::Large] {
+            st.cfg.search.start_size = mode;
+            for width in [480.0, 1280.0] {
+                let ctx = Ctx { w: width, ..screen(768.0) };
+                for query in ["", "notes"] {
+                    st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new(query));
+                    let dims = size(&st, ctx);
+                    let out = easel.draw(&st, ctx, dims, draw);
+                    let (field, power) = (&out.spots[0], &out.spots[1]);
+                    assert!(matches!(field.act, Act::Field(Field::Search)));
+                    assert!(matches!(power.act, Act::Open(What::Menu(Menu::Power))));
+                    assert_eq!(power.role, Role::Button);
+                    assert!(!power.label.is_empty() && power.tip.as_ref() == Some(&power.label));
+                    assert_eq!((power.r.w, power.r.h, power.r.cy()), (48.0, 48.0, 42.0));
+                    assert!((dims.0 - power.r.cx() - 42.0).abs() < 0.01);
+                    assert!(field.r.right() + 9.99 <= power.r.x && field.r.cy() == power.r.cy());
+                    assert_eq!(out.body.is_some(), query.is_empty());
+                }
+            }
         }
     }
     #[test]

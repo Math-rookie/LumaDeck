@@ -123,19 +123,12 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::Bar => {
-            use smooth_core::config::FusionLayout::*;
-            let (split, top) = if st.cfg.general.classic_island { ("顶部横线 + 底部 Dock", "仅顶部横线") } else { ("常显胶囊 + 底部 Dock", "仅顶部胶囊") };
-            let choose = |layout, label: &str| i(if st.cfg.general.fusion == layout { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c: &mut Config| c.general.fusion = layout)));
             let mut rows = vec![
                 i(g::SETTINGS, "LumaDeck 设置", Act::Open(What::Settings(Page::General))),
                 i(g::APPS, "应用启动台", Act::Open(What::Start)),
                 i(g::HOME, "LumaDeck 主页", Act::Open(What::Home)),
-                i(if st.smart_requested { g::CHECK } else { NONE }, if st.smart_failed { "智能沉浸模式（重试）" } else { "智能沉浸模式" }, Act::SmartDock),
                 None,
-                choose(Split, split),
-                choose(Top, top),
-                choose(Dock, "仅 Dock"),
-                choose(Merged, "合并到底部 Dock"),
+                i(if st.smart_requested { g::CHECK } else { NONE }, if st.smart_failed { "智能沉浸模式（重试）" } else { "智能沉浸模式" }, Act::SmartDock),
                 None,
             ];
             if st.trial_toggle {
@@ -273,18 +266,22 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             super::settings::details().map(line).into()
         }
         Menu::Power => {
-            let mut v = vec![i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)), i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep))];
+            let mut v = vec![i(g::LOCK, "锁定", Act::Session(Session::Lock)), i(g::MOON, "睡眠", Act::Session(Session::Sleep))];
             if st.can_hibernate {
-                v.push(i(g::HIBERNATE, tr("Hibernate"), Act::Session(Session::Hibernate)));
+                v.push(i(g::HIBERNATE, "休眠", Act::Session(Session::Hibernate)));
             }
-            v.extend([
-                i(g::SIGN_OUT, tr("Sign out"), Act::Session(Session::SignOut)),
-                None,
-                i(g::RESTART, tr("Restart"), Act::Session(Session::Restart)),
-                i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
-            ]);
+            v.extend([None, i(g::RESTART, "重启", Act::Session(Session::Restart)), i(g::POWER, "关机", Act::Session(Session::ShutDown))]);
             v
         }
+        Menu::ConfirmPower(action, opened) => {
+            let (glyph, title, confirm) = match action {
+                Session::Restart => (g::RESTART, "要重启电脑吗？", "确认重启"),
+                Session::ShutDown => (g::POWER, "要关闭电脑吗？", "确认关机"),
+                _ => return vec![i(g::CLOSE, "取消", Act::None)],
+            };
+            vec![says(QUESTION, title.into()), says(NOTE, "请先保存正在编辑的文件。".into()), None, i(g::CLOSE, "取消", Act::None), bad(glyph, confirm, Act::ConfirmSession(*action, *opened))]
+        }
+        Menu::PowerError => vec![says(QUESTION, "Windows 未能执行该操作".into()), i(g::CLOSE, "关闭", Act::None)],
         Menu::Tray(pid, key) => {
             let (glyph, label) = if st.cfg.bar.tray_pins.contains(key) { (g::UNPIN, tr("Unpin from the bar")) } else { (g::PIN, tr("Pin to the bar")) };
             let mut rows = vec![i(glyph, label, super::quick::toggle_pin(key.clone())), i(g::HIDE, tr("Hide this icon"), super::quick::toggle_hidden(key.clone()))];
@@ -496,17 +493,40 @@ mod tests {
     }
 
     #[test]
+    fn luma_power_menu_actions_and_confirmation_labels() {
+        let mut st = crate::ui::tests::state();
+        let ctx = crate::ui::tests::screen(1080.0);
+        for hibernate in [false, true] {
+            st.can_hibernate = hibernate;
+            let v = items(&st, ctx, &Menu::Power);
+            let labels: Vec<_> = v.iter().flatten().map(|i| i.label.as_str()).collect();
+            if hibernate {
+                assert_eq!(labels, ["锁定", "睡眠", "休眠", "重启", "关机"]);
+            } else {
+                assert_eq!(labels, ["锁定", "睡眠", "重启", "关机"]);
+            }
+            for (action, title) in [(Session::Restart, "确认重启"), (Session::ShutDown, "确认关机")] {
+                let time = std::time::Instant::now();
+                let question = items(&st, ctx, &Menu::ConfirmPower(action, time));
+                let mut choices = question.iter().flatten().filter(|i| !matches!(i.glyph, QUESTION | NOTE));
+                let cancel = choices.next().unwrap();
+                assert!(cancel.label == "取消" && matches!(cancel.act, Act::None));
+                let accept = choices.next().unwrap();
+                assert!(accept.bad && accept.label == title && matches!(accept.act, Act::ConfirmSession(a, t) if a == action && t == time));
+                assert!(choices.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn luma_bar_menu_only_offers_safe_local_actions() {
         let st = crate::ui::tests::state();
         let rows = items(&st, crate::ui::tests::screen(1080.0), &Menu::Bar);
         let home = rows.iter().flatten().find(|item| matches!(item.act, Act::Open(What::Home))).unwrap();
         assert_eq!(home.label, "LumaDeck 主页");
         assert_eq!(home.glyph, g::HOME);
-        let actions: Vec<_> = rows.into_iter().flatten().map(|item| item.act).collect();
-        assert!(matches!(
-            &actions[..],
-            [Act::Open(What::Settings(Page::General)), Act::Open(What::Start), Act::Open(What::Home), Act::SmartDock, Act::Set(_), Act::Set(_), Act::Set(_), Act::Set(_), Act::Quit]
-        ));
+        let actions: Vec<_> = rows.into_iter().map(|row| row.map(|item| item.act)).collect();
+        assert!(matches!(&actions[..], [Some(Act::Open(What::Settings(Page::General))), Some(Act::Open(What::Start)), Some(Act::Open(What::Home)), None, Some(Act::SmartDock), None, Some(Act::Quit)]));
     }
     #[test]
     fn luma_smart_dock_checkmark_is_session_only() {
@@ -531,15 +551,17 @@ mod tests {
         }
     }
     #[test]
-    fn luma_bar_menu_describes_the_active_top_style() {
-        use smooth_core::config::FusionLayout;
+    fn luma_bar_menu_has_no_layout_or_power_shortcuts_in_any_layout() {
+        use smooth_core::config::FusionLayout::*;
         let mut st = crate::ui::tests::state();
-        st.cfg.general.fusion = FusionLayout::Top;
-        for (classic, label) in [(true, "仅顶部横线"), (false, "仅顶部胶囊")] {
-            st.cfg.general.classic_island = classic;
-            let choices = items(&st, crate::ui::tests::screen(1080.0), &Menu::Bar);
-            let checked: Vec<_> = choices.iter().flatten().filter(|i| i.glyph == g::CHECK).map(|i| i.label.as_str()).collect();
-            assert_eq!(checked, [label]);
+        for layout in [Split, Top, Dock, Merged] {
+            st.cfg.general.fusion = layout;
+            for classic in [true, false] {
+                st.cfg.general.classic_island = classic;
+                let choices = items(&st, crate::ui::tests::screen(1080.0), &Menu::Bar);
+                let labels: Vec<_> = choices.iter().flatten().map(|i| i.label.as_str()).collect();
+                assert_eq!(labels, ["LumaDeck 设置", "应用启动台", "LumaDeck 主页", "智能沉浸模式", "退出 LumaDeck"]);
+            }
         }
     }
     #[test]
