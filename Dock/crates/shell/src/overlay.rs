@@ -66,7 +66,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
     use smooth_core::config::FusionLayout::*;
-    matches!(w, What::Start | What::Calendar | What::Widget(Island::Status | Island::Network) | What::Quick(Quick::Bluetooth | Quick::Sound))
+    matches!(w, What::Start | What::Calendar | What::Widget(Island::Status | Island::Network) | What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power))
         || (matches!(w, What::Home) && (st.classic_open || matches!(st.cfg.general.fusion, Dock | Merged)))
         || (panel_owner(w).is_some() && st.cfg.bar.floats())
 }
@@ -111,7 +111,9 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         What::Note | What::ChatHint(_) => p.from,
         What::Menu(Menu::Power | Menu::ConfirmPower(..) | Menu::PowerError) => layout::launcher_power(st, ctx, p.from, s),
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
-        What::Widget(Island::Tray | Island::Network | Island::Status) | What::Quick(Quick::Bluetooth | Quick::Sound) => layout::above(st, ctx, p.from, s, 8.0),
+        What::Widget(Island::Tray | Island::Network | Island::Status) | What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power) => {
+            layout::above(st, ctx, p.from, s, 8.0)
+        }
         // Magnified apps reach above the bar.
         What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
         w if floats(st, w) => layout::popover(st, ctx, p.from, s),
@@ -344,7 +346,7 @@ impl Overlay {
     /// `covered`: something is full screen there, so it starts out of sight. `game`: as after `vanish`.
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, covered: bool, game: bool) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
-        Self::inside(gfx, st, m, show, input, covered, game).inspect_err(|_| {
+        Self::inside(gfx, st, m, show, input, covered, game).inspect(|_| crate::drop::accept(input)).inspect_err(|_| {
             win::destroy(input);
             win::destroy(show);
         })
@@ -620,7 +622,7 @@ impl Overlay {
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
-        let chat = shown.chat_hint.filter(|hint| card.is_none() && self.m.primary && !self.kept_off && (hint.ai.is_some() || matches!(self.side, Side::Panel | Side::Pill)));
+        let chat = shown.chat_hint.filter(|hint| card.is_none() && self.m.primary && !self.kept_off && (hint.has_ai() || matches!(self.side, Side::Panel | Side::Pill)));
         // On a screen where its island is left out, a panel floats.
         let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
         let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
@@ -1069,6 +1071,19 @@ impl Overlay {
         (2.0 * self.scale).round().max(2.0) as i32
     }
 
+    // The final 7 DIP lie outside the right capsule. No extra painted strip.
+    fn desktop_zone(&self, st: &State) -> Option<(i32, i32, i32, i32, i32)> {
+        if !st.cfg.general.desktop_corner || !self.m.primary || self.edge_blocked() || self.side != Side::Here || !self.bar.iter().any(|(i, _)| *i == Island::Status) {
+            return None;
+        }
+        let width = (7. * self.scale).round().max(1.) as i32;
+        let height = (32. * self.scale).round() as i32;
+        Some((self.m.w - width, self.m.h - height, self.m.w, self.m.h, 0))
+    }
+    pub fn at_desktop_corner(&self, st: &State, sx: i32, sy: i32) -> bool {
+        self.desktop_zone(st).is_some_and(|(l, t, r, b, _)| (l..r).contains(&(sx - self.m.x)) && (t..b).contains(&(sy - self.m.y)))
+    }
+
     /// Take clicks exactly where there is glass.
     fn mask(&mut self, st: &State) {
         let k = self.scale;
@@ -1091,12 +1106,13 @@ impl Overlay {
         }
         // Only painted surfaces can intercept input. Never join top and bottom into a strip.
         for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
-            if matches!(s.what, What::ChatHint(hint) if self.kept_off || (hint.ai.is_none() && !matches!(self.side, Side::Panel | Side::Pill))) {
+            if matches!(s.what, What::ChatHint(hint) if self.kept_off || (!hint.has_ai() && !matches!(self.side, Side::Panel | Side::Pill))) {
                 continue;
             }
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
         }
+        v.extend(self.desktop_zone(st));
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
             if bounds != self.input_bounds {

@@ -11,7 +11,7 @@ use std::rc::Rc;
 pub fn snapshot(st: &State) -> String {
     let mut form = Form::default();
     describe(st, &mut form);
-    json!({"pages": form.pages, "look": panel_look(st)}).to_string()
+    json!({"pages": form.pages, "look": panel_look(st), "portable":crate::portable::ProfileFile::export(st)}).to_string()
 }
 
 // Use the resolved Dock palette, including Windows contrast colours and the
@@ -287,6 +287,8 @@ fn dock(st: &State, f: &mut Form) {
     {
         f.toggle(key, label, "", cfg.status.shows(symbol), move |c, v| c.status.show(symbol, v));
     }
+    f.toggle("input_status", "输入法状态", "左键切换中英文或键盘，右键选择输入法", cfg.general.input_status, |c, v| c.general.input_status = v);
+    f.toggle("desktop_corner", "右下角显示桌面", "点击屏幕右下角显示桌面，再点还原窗口", cfg.general.desktop_corner, |c, v| c.general.desktop_corner = v);
     f.section("icons", "应用图标");
     f.slider("icon_size", "图标大小", b.icon_size, (Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX), "px", |c, v| c.bar.icon_size = v);
     f.toggle("magnify", "悬停时放大图标", "", b.magnify, |c, v| c.bar.magnify = v);
@@ -314,6 +316,32 @@ fn applications(st: &State, f: &mut Form) {
     }
     f.toggle("labels", "悬停时显示应用名称", "", b.labels, |c, v| c.bar.labels = v);
     f.toggle("badges", "消息红点与悬浮提醒", "微信、QQ、应用闪烁与 AI 任务状态。全屏时隐藏，不显示消息正文。", b.badges, |c, v| c.bar.badges = v);
+    f.toggle("recent_items", "最近使用的文件与文件夹", "在应用右键菜单中显示，遵循 Windows 最近项目设置", st.cfg.general.recent_items, |c, v| c.general.recent_items = v);
+    if st.installed {
+        f.section("exceptions", "智能沉浸例外");
+        f.button("rule_list", "按应用设置 Dock 显示方式", "仅在智能沉浸下生效。真正全屏时始终隐藏。", if st.pick_rule { "收起" } else { "选择运行中的应用" }, || Act::ChooseRule(!st.pick_rule));
+        let rules = &st.cfg.general.dock_rules;
+        let mut apps: std::collections::BTreeSet<String> = rules.keys().cloned().collect();
+        if st.pick_rule {
+            apps.extend(st.wins.iter().filter_map(|w| crate::immersion::program(&w.exe)));
+        }
+        for exe in apps {
+            let mut hash = DefaultHasher::new();
+            exe.hash(&mut hash);
+            let key = format!("rule_{:016x}", hash.finish());
+            let value = rules.get(&exe).copied().unwrap_or(0);
+            f.select(&key, &exe, "全屏时始终隐藏", value as usize, &["自动", "保持显示", "触底唤出"], |n| {
+                let id = exe.clone();
+                Act::Set(Rc::new(move |c| {
+                    if n == 0 {
+                        c.general.dock_rules.remove(&id);
+                    } else {
+                        c.general.dock_rules.insert(id.clone(), n as u8);
+                    }
+                }))
+            });
+        }
+    }
     hidden(st, f, false);
 }
 
@@ -540,6 +568,23 @@ mod tests {
         assert!(action(&st, "folders", 0).is_none());
     }
 
+    #[test]
+    fn luma_exception_controls_do_not_retarget_after_window_changes() {
+        let mut st = state();
+        st.installed = true;
+        st.pick_rule = true;
+        st.wins = vec![smooth_platform::wins::Win { hwnd: 7, pid: 7, title: "Private".into(), exe: r"C:\Sensitive\Demo.exe".into(), aumid: String::new(), monitor: 1, minimized: false }];
+        let row = rows(&st).into_iter().find(|r| r["label"] == "demo.exe").unwrap();
+        assert!(!snapshot(&st).contains("Sensitive"));
+        let key = row["key"].as_str().unwrap();
+        apply(&mut st, key, 1);
+        assert_eq!(st.cfg.general.dock_rules["demo.exe"], 1);
+        st.wins.clear();
+        st.pick_rule = false;
+        apply(&mut st, key, 0);
+        assert!(st.cfg.general.dock_rules.is_empty());
+        assert!(action(&st, key, 2).is_none());
+    }
     #[test]
     fn luma_settings_hidden_entries_keep_their_identity_and_do_not_send_paths() {
         let mut st = state();

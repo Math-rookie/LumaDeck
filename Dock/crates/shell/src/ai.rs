@@ -227,6 +227,7 @@ pub struct Inbox {
     channels: Channels,
     preview: Option<(Notice, Instant)>,
     entries: std::collections::VecDeque<Entry>,
+    pub(super) badges: [Option<Notice>; 4],
     displayed: Option<Instant>,
     last: [Option<(Status, Instant)>; 4],
     serial: u32,
@@ -247,6 +248,7 @@ impl Inbox {
         for p in PROVIDERS {
             if !channels.allows(p) {
                 self.last[p as usize] = None;
+                self.badges[p as usize] = None;
             }
         }
         true
@@ -258,6 +260,7 @@ impl Inbox {
     }
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.badges = [None; 4];
         self.preview = None;
         self.displayed = None;
         self.last = [None; 4];
@@ -283,6 +286,7 @@ impl Inbox {
             return false;
         }
         *last = Some((event.status, now));
+        self.badges[provider as usize] = None;
         if self.entries.front().is_some_and(|a| a.notice.event.provider == provider) {
             self.displayed = None;
         }
@@ -302,6 +306,11 @@ impl Inbox {
             }
             return false;
         }
+        let badge = &mut self.badges[n.event.provider as usize];
+        if *badge == Some(n) {
+            *badge = None;
+            return true;
+        }
         if !self.entries.front().is_some_and(|e| e.notice == n) {
             return false;
         }
@@ -309,7 +318,7 @@ impl Inbox {
         self.displayed = None;
         true
     }
-    // Only visible time counts. Old items silently expire after five minutes.
+    // Only visible time counts. One unresolved badge per provider, in memory only.
     pub fn next(&mut self, st: &State, now: Instant) -> Option<Notice> {
         if !st.cfg.bar.badges {
             self.clear();
@@ -318,7 +327,24 @@ impl Inbox {
         if let (Some(e), Some(t)) = (self.entries.front_mut(), self.displayed.take()) {
             e.left = e.left.saturating_sub(now.saturating_duration_since(t));
         }
-        self.entries.retain(|e| !e.left.is_zero() && now.saturating_duration_since(e.arrived) < Duration::from_secs(300) && !e.notice.event.muted(st));
+        for badge in &mut self.badges {
+            if badge.is_some_and(|n| n.event.muted(st)) {
+                *badge = None;
+            }
+        }
+        self.entries.retain(|e| {
+            let n = e.notice;
+            if n.event.muted(st) {
+                return false;
+            }
+            if !e.left.is_zero() && now.saturating_duration_since(e.arrived) < Duration::from_secs(300) {
+                return true;
+            }
+            if matches!(n.event.status, Status::Approval | Status::Failed) {
+                self.badges[n.event.provider as usize] = Some(n);
+            }
+            false
+        });
         self.preview = self.preview.filter(|&(_, end)| now < end);
         self.entries.front().map(|e| e.notice).or_else(|| self.preview.map(|(n, _)| n))
     }
@@ -448,6 +474,33 @@ mod tests {
         assert!(!Inbox::default().receive(event, &st, Instant::now()));
     }
     #[test]
+    fn luma_ai_badges_keep_unresolved_sources_and_drop_old_clicks() {
+        let mut st = crate::ui::tests::state();
+        st.cfg.bar.badges = true;
+        let mut q = Inbox::default();
+        let at = Instant::now();
+        let a = Event::parse("codex", "approval").unwrap();
+        let b = Event::parse("gemini", "failed").unwrap();
+        q.receive(a, &st, at);
+        q.receive(b, &st, at);
+        let old = q.next(&st, at).unwrap();
+        q.visible(at);
+        let later = at + Duration::from_secs(8);
+        assert_eq!(q.next(&st, later).unwrap().event, b);
+        q.visible(later);
+        let end = later + Duration::from_secs(7200);
+        assert!(q.next(&st, end).is_none());
+        assert_eq!(q.badges.iter().flatten().count(), 2);
+        q.receive(Event { status: Status::Completed, ..a }, &st, end);
+        assert!(!q.dismiss(old));
+        assert_eq!(q.badges.iter().flatten().count(), 1);
+        q.receive(Event { status: Status::Clear, ..b }, &st, end);
+        q.next(&st, end);
+        q.visible(end);
+        assert!(q.next(&st, end + Duration::from_secs(5)).is_none());
+        assert_eq!(q.badges, [None; 4]);
+    }
+    #[test]
     fn luma_ai_queue_suspends_supersedes_and_expires() {
         let mut st = crate::ui::tests::state();
         st.cfg.bar.badges = true;
@@ -468,7 +521,12 @@ mod tests {
         assert_eq!(q.next(&st, later).unwrap().event, b);
         q.visible(later);
         assert_eq!(q.next(&st, later + Duration::from_secs(6)).unwrap().event.status, Status::Completed);
-        assert!(q.next(&st, later + Duration::from_secs(301)).is_none());
+        let stale = later + Duration::from_secs(301);
+        assert!(q.next(&st, stale).is_none());
+        let badge = q.badges[b.provider as usize].unwrap();
+        assert_eq!(badge.event, b);
+        assert!(q.dismiss(badge));
+        assert!(!q.dismiss(badge));
         q.receive(a, &st, later);
         q.receive(Event { status: Status::Clear, ..a }, &st, later);
         assert!(q.next(&st, later).is_none());

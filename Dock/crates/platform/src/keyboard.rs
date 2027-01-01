@@ -153,6 +153,9 @@ fn choose(h: isize, to: isize) -> bool {
             }
             wait(25);
         }
+        if h.is_invalid() || GetForegroundWindow() != h || !ids().contains(&to) {
+            return false;
+        }
         let (part, thread) = typed_into(h);
         let ask = |w| PostMessageW(Some(w), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(to)).is_ok();
         if !ask(part) {
@@ -164,7 +167,44 @@ fn choose(h: isize, to: isize) -> bool {
     }
 }
 
+// The system IME owns the composition. Only ask it to change its input
+// mode; never synthesize keystrokes or inspect the edit control's contents.
+fn switch_mode(h: isize) -> bool {
+    let root = hwnd(h);
+    for _ in 0..12 {
+        if unsafe { GetForegroundWindow() } == root {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if root.is_invalid() || unsafe { GetForegroundWindow() } != root {
+        return false;
+    }
+    let (part, thread) = typed_into(root);
+    let Some(current) = layout(thread) else { return false };
+    if current & 0x3ff == 4 {
+        if let Some((open, bits)) = mode(part) {
+            let ime = unsafe { ImmGetDefaultIMEWnd(part) };
+            if ime.is_invalid() {
+                return false;
+            }
+            let send = |what, value| unsafe { GetForegroundWindow() == root && SendMessageTimeoutW(ime, WM_IME_CONTROL, WPARAM(what), LPARAM(value), SMTO_ABORTIFHUNG, 100, None).0 != 0 };
+            let native = open && bits & 1 != 0;
+            // IMC_SETOPENSTATUS / IMC_SETCONVERSIONMODE. Preserve width and punctuation.
+            if !open && !send(6, 1) {
+                return false;
+            }
+            if !send(2, if native { bits & !1 } else { bits | 1 } as isize) {
+                return false;
+            }
+            return mode(part).is_some_and(|(on, flags)| (on && flags & 1 != 0) != native);
+        }
+    }
+    next(&ids(), current, 1).is_some_and(|to| choose(h, to))
+}
+
 pub enum Ask {
+    Switch(isize),
     /// See what this window is typed into with, once it had time to change.
     Look(isize),
     Choose(isize, isize),
@@ -189,6 +229,10 @@ pub fn start(post: Post<Now>) -> Sender<Ask> {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Ok(ask) => {
                     let (h, to) = match ask {
+                        Ask::Switch(h) => {
+                            new.refused = !switch_mode(h);
+                            (h, None)
+                        }
                         Ask::Look(h) => (h, None),
                         Ask::Choose(h, id) => (h, Some(id)),
                         Ask::Next(h, by) => (h, layout(typed_into(hwnd(h)).1).and_then(|now| next(&ids(), now, by))),
@@ -200,7 +244,9 @@ pub fn start(post: Post<Now>) -> Sender<Ask> {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     looks += 1;
-                    new.refused = false;
+                    if new.window != window || looks == LOOKS.len() {
+                        new.refused = false;
+                    }
                     let (part, thread) = typed_into(hwnd(window));
                     // Nothing for a window that is gone, so nobody is asked about it either.
                     if let Some(k) = layout(thread) {

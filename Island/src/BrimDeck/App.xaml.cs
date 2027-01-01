@@ -232,6 +232,11 @@ public partial class App : Application
                     if (_settingsWindow is { IsVisible: true } existing) BringSettingsForward(existing);
                     continue;
                 }
+                if (line is "profile-ok" or "profile-invalid")
+                {
+                    _settingsWindow?.ProfileStatus(line == "profile-ok" ? "导入成功。原设置已保存在 Backups 文件夹。" : "文件不兼容或备份、保存失败，原设置已保留。");
+                    continue;
+                }
                 if (line.StartsWith("snapshot ", StringComparison.Ordinal))
                 {
                     _settingsWindow?.ApplySnapshot(line[9..]);

@@ -206,12 +206,10 @@ fn describe(d: &IDataObject, h: Option<&Hint>) {
 }
 
 impl Target {
+    // The Dock is a spring-loaded switch, never the destination of a drop.
+    // Do not tell the source to remove or copy anything, even on mouse-up.
     fn effect(&self) -> DROPEFFECT {
-        if self.load.get() == Load::Other {
-            DROPEFFECT_NONE
-        } else {
-            DROPEFFECT_COPY
-        }
+        DROPEFFECT_NONE
     }
     fn say(&self, h: Option<Hint>) {
         if *self.said.borrow() == h {
@@ -228,8 +226,9 @@ impl Target {
 }
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        self.load.set(d.as_ref().map_or(Load::Other, load));
-        self.data.replace(d.as_ref().cloned());
+        // Only ask for the format. Never request file names, pixels or text.
+        let is_file = d.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&format(CF_HDROP)).is_ok() });
+        self.load.set(if is_file { Load::Files } else { Load::Other });
         self.said.take();
         hint(None);
         unsafe {
@@ -274,12 +273,8 @@ impl IDropTarget_Impl for Target_Impl {
                     let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, self.effect());
                 }
             }
-            let f = files(d);
-            let p = if self.load.get() == Load::Pictures { pictures(d) } else { vec![] };
-            // The address of a picture is all there is if it cannot be read.
-            let t = if f.is_empty() { text(d) } else { None };
-            push(Ev::Drop(self.win, self.load.get(), (pt.x, pt.y), f, p, t));
         }
+        push(Ev::Drag(self.win, self.load.get(), None));
         Ok(())
     }
 }
@@ -302,6 +297,28 @@ pub fn refuse(win: isize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn luma_external_file_drag_only_signals_hover_and_never_accepts_drop() {
+        let _ole = unsafe { OleInitialize(None) };
+        let d: IDataObject = unsafe { SHCreateDataObject(None, None, None) }.unwrap();
+        // Synthetic descriptor. The hover path must not dereference it.
+        unsafe {
+            put(&d, format(CF_HDROP), &[0u8; 24]);
+        }
+        let t: IDropTarget = Target { win: 123, load: Cell::new(Load::Other), helper: None, data: Default::default(), said: Default::default() }.into();
+        let mut out = DROPEFFECT_COPY;
+        unsafe {
+            t.DragEnter(&d, MODIFIERKEYS_FLAGS(1), POINTL { x: 42, y: 25 }, &mut out).unwrap();
+            assert_eq!(out, DROPEFFECT_NONE);
+            assert!(matches!(crate::win::next(), Some(Ev::Drag(123, Load::Files, Some((42, 25))))));
+            t.DragOver(MODIFIERKEYS_FLAGS(1), POINTL { x: 89, y: 31 }, &mut out).unwrap();
+            assert!(matches!(crate::win::next(), Some(Ev::Drag(123, Load::Files, Some((89, 31))))));
+            t.Drop(&d, MODIFIERKEYS_FLAGS(0), POINTL { x: 89, y: 31 }, &mut out).unwrap();
+            assert_eq!(out, DROPEFFECT_NONE);
+            assert!(matches!(crate::win::next(), Some(Ev::Drag(123, Load::Files, None))));
+            assert!(crate::win::next().is_none());
+        }
+    }
     #[test]
     fn the_words_by_the_pointer_change_while_something_is_held() {
         let d: IDataObject = unsafe { SHCreateDataObject(None, None, None) }.unwrap();

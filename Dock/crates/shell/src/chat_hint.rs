@@ -36,6 +36,7 @@ const PAGE: usize = 4;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Hint {
     pub ai: Option<crate::ai::Notice>,
+    pub badges: [Option<crate::ai::Notice>; 4],
     pub wechat: bool,
     pub qq: bool,
     pub windows: [Option<Flash>; PAGE],
@@ -44,15 +45,21 @@ pub struct Hint {
 }
 
 impl Hint {
+    pub fn has_ai(self) -> bool {
+        self.ai.is_some() || self.badges.iter().any(Option::is_some)
+    }
+    pub fn has_notice(self, n: crate::ai::Notice) -> bool {
+        self.ai == Some(n) || self.badges.contains(&Some(n))
+    }
     pub(crate) fn count(self) -> usize {
-        usize::from(self.ai.is_some()) + usize::from(self.wechat) + usize::from(self.qq) + self.windows.iter().flatten().count() + usize::from(self.more > 0)
+        self.badges.iter().flatten().count() + usize::from(self.ai.is_some()) + usize::from(self.wechat) + usize::from(self.qq) + self.windows.iter().flatten().count() + usize::from(self.more > 0)
     }
     pub fn size(self) -> (f32, f32) {
         if self.ai.is_some() {
             return (270.0, 40.0);
         }
         let count = self.count();
-        let width = if self.expanded && count == 1 {
+        let width = if self.expanded && count == 1 && !self.has_ai() {
             if self.windows[0].is_some() {
                 200.0
             } else {
@@ -89,7 +96,7 @@ impl Timing {
         if !free {
             return None;
         }
-        if n > 1 {
+        if n > 1 || pending.has_ai() {
             self.until = None;
         } else if !self.shown.includes_single(pending) {
             self.until = Some(now + Duration::from_secs(3));
@@ -192,7 +199,7 @@ impl Controller {
 
     pub fn update(&mut self, st: &State, monitor: isize, eligible: bool, dock_hidden: bool, now: Instant) -> (Option<Hint>, Option<Instant>) {
         let mut ai = self.ai.next(st, now);
-        let pending = if dock_hidden && ai.is_some_and(|n| n.preview) {
+        let mut pending = if dock_hidden && ai.is_some_and(|n| n.preview) {
             let real = self.pending(st);
             if real.count() > 0 {
                 ai = None;
@@ -207,6 +214,9 @@ impl Controller {
         } else {
             Hint::default()
         };
+        if ai.is_none() {
+            pending.badges = self.ai.badges;
+        }
         if pending.count() == 0 || !eligible {
             self.corner = None;
             return (self.timing.update(pending, false, now), None);

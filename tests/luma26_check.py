@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.15 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.18 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots.
 Pass --ai-panel-only after the exe path to exercise the WPF page in an isolated profile.
 Pass --close-only after the exe path to run the window-close checks separately."""
@@ -135,8 +135,8 @@ def stopped():
 # All physical positions below use screen coordinates. Region data and injected
 # mouse messages alone use coordinates relative to the current input window.
 getdata=api(gdi,'GetRegionData',DWORD,HANDLE,DWORD,LPVOID)
-# Installed Dock menu: five 34 DIP rows, two 9 DIP dividers and 7 DIP at each end.
-rows={'settings':24, 'launcher':58, 'home':92, 'immersion':135, 'quit':178}
+# Installed Dock menu: six 34 DIP rows, two 9 DIP dividers and 7 DIP at each end.
+rows={'settings':24, 'launcher':58, 'home':92, 'manager':126, 'immersion':169, 'quit':212}
 mid=(getsys(0)//2,getsys(1)//2)
 
 def post(w,msg,wp,lp,key='input'):
@@ -159,6 +159,7 @@ class Shape:
         self.x,self.y,self.right,self.bottom=rect(w)
         self.bands=[]
         self.boxes=[]
+        self.corner=[]
         self.center=False
         self.input_visible=bool(isvisible(w))
         clip=rgn(0,0,0,0)
@@ -180,6 +181,11 @@ class Shape:
                 x,y,r,b=xy(RECT.from_buffer_copy(buf,offset+i*sizeof(RECT)))
                 x,r=x+self.x,r+self.x
                 y,b=y+self.y,b+self.y
+                # The optional 7-DIP desktop zone is separate from all three
+                # capsules and never part of the two-pixel reveal edge.
+                if r==getsys(0) and abs(r-x-7*self.k)<=1 and y>mid[1]:
+                    self.corner.append((x,y,r,b))
+                    continue
                 self.boxes.append((x,y,r,b))
                 if self.bands and self.bands[-1][3]>=y:
                     l,t,h,z=self.bands[-1]
@@ -226,9 +232,9 @@ class Shape:
         for y,b in col:
             if y<=bottom<=b:
                 bottom=b
-        if abs(bottom-top-202*self.k)>1:
+        if abs(bottom-top-236*self.k)>1:
             return None
-        return (x,bottom-round(202*self.k) if upper else top)
+        return (x,bottom-round(236*self.k) if upper else top)
 
 def inspect(hidden=False):
     ws=own()
@@ -916,6 +922,18 @@ def check_immersion(s):
                 hint('AI '+provider+' '+state,(270,))
                 ai(provider,'clear')
                 wait_edge('AI clear '+provider+' '+state)
+        ai('codex','approval')
+        hint('AI approval expanded',(270,))
+        hint('AI approval shrinks after visible time',(40,),12)
+        ai('gemini','failed')
+        hint('AI failure above existing badge',(270,))
+        compact=hint('Two unresolved statuses stay independently clickable',(77,),9)
+        x,y,r,b=compact.bands[0]
+        compact.click(x+round(20*compact.k),(y+b)//2,right=True)
+        hint('Right click clears only the first badge',(40,))
+        ai('gemini','completed')
+        hint('A newer event replaces the failure badge',(270,))
+        observe('Completion expires automatically',edge,8,hidden=True,stable=.3)
         assert fixture('focus-stop')==handle
     def ai_controls():
         # Only the isolated test copy is allowed to write reminder switches.
@@ -1260,6 +1278,17 @@ try:
         status,right=spans[2]
         return status,right,yy
     capsule_regions(s,'split','Split with WPF')
+    assert conf['general']['desktop_corner'] and conf['general']['input_status'] and conf['general']['recent_items']
+    assert s.corner and abs(sum(b-y for x,y,r,b in s.corner)-32*s.k)<=1,('Desktop corner size',s.corner)
+    assert all(x>capsules(s)[1] for x,y,r,b in s.corner)
+    log('Separate 7 x 32 DIP desktop corner confirmed outside the status capsule')
+    marker=cfg.parent/'shell-action.fixture'
+    assert not marker.exists()
+    cx,cy,_,_=s.corner[0]
+    s.click(cx+1,cy+1)
+    s=observe('corner invokes only the mock desktop action',lambda z:z.layout('dock') and marker.exists() and marker.read_text()=='desktop')
+    choose(s,'manager')
+    s=observe('mock task manager command closes the menu',lambda z:z.layout('dock') and marker.read_text()=='manager')
     # Both the focused reminder run and the full run change the Dock margin.
     ic=folder/'LumaDeck.data/Island/settings.json'
     import json
@@ -1395,6 +1424,29 @@ try:
         valid=[(152,64)]+[(20+min(n,5)*44,20+min(4,(n+4)//5)*44) for n in range(1,21)]
         return any(abs((r-x)/z.k-w)<3 and abs((b-y)/z.k-h)<3 for w,h in valid) and abs((r+x)/2-trial_tray(z)[0])<10*z.k and 0<z.bands[-1][1]-b<15*z.k
     tray=observe('compact tray above its own anchor',mini_panel,6)
+    # These five synthetic icons are served only in the private fixture.
+    def tray_drag(z,a,b):
+        assert z.w==own().get('input') and wait(pi.proc,0)==258 and cfg.is_relative_to(folder)
+        for msg,xy in [(0x201,a),(0x200,b),(0x202,b)]:
+            ox,oy=rect(z.w)[:2]
+            dx,dy=xy[0]-ox,xy[1]-oy
+            post(z.w,msg,0 if msg==0x202 else 1,(dx&65535)|((dy&65535)<<16))
+    def local_pins():
+        return tomllib.loads(cfg.read_text('utf8'))['bar'].get('tray_pins',[])
+    orig,far,ty=capsules(tray)
+    left,top,r,b=tray.bands[0]
+    assert abs((r-left)/tray.k-240)<3 and not local_pins()
+    icon=(left+round(32*tray.k),top+round(32*tray.k))
+    arrow=trial_tray(tray)
+    tray_drag(tray,icon,arrow)
+    pinned=observe('drag mock tray icon onto status capsule',lambda z:len(z.bands)==2 and local_pins()==['accessible:mock1:0'],6)
+    near,right,yy=capsules(pinned)
+    assert abs(orig-near-32*pinned.k)<=1 and right==far
+    x,y,r,b=pinned.bands[0]
+    assert abs((r-x)/pinned.k-196)<3
+    tray_drag(pinned,(near+round(22*pinned.k),yy),((x+r)//2,(y+b)//2))
+    tray=observe('drag pinned icon back and persist unpin',lambda z:mini_panel(z) and not local_pins(),6)
+    assert capsules(tray)[:2]==(orig,far)
     tray.click(*trial_tray(tray))
     s=observe('close tray at same anchor',lambda z:z.layout('dock') and len(islands())==1,5)
     assert all(k not in conf['status']['hidden'] for k in ('battery','sound','network','clock'))
@@ -1432,25 +1484,25 @@ try:
     # device row or Windows settings shortcut, even with simulated devices.
     def open_quick(z,entry):
         click_quick(z,entry)
-        return quick_panel(entry+' opens quick settings',236)
+        return quick_panel(entry+' opens quick settings',296)
 
     def close_quick(z,entry,source='quick settings'):
         click_quick(z,entry)
         return observe(entry+' closes '+source,lambda v:v.layout('dock') and len(islands())==1,5)
 
     def open_detail(z,page):
-        dx,dy={'Bluetooth':(334,46),'sound output':(320,200)}[page]
+        dx,dy={'Bluetooth':(334,46),'sound output':(320,200),'mixer':(55,258),'mic':(141,258),'power':(227,258)}[page]
         x,y,_,_=z.bands[-2]
         z.click(x+round(dx*z.k),y+round(dy*z.k))
         return quick_panel('open '+page+' details',336)
 
     # Opening from each icon and closing from its neighbour must never
     # replace the panel with a second popup. Exercise both Back buttons.
-    for first,last,page in [('network','speaker','Bluetooth'),('speaker','battery','sound output')]:
+    for first,last,page in [('network','speaker','Bluetooth'),('speaker','battery','sound output'),('network','speaker','mixer'),('speaker','battery','mic'),('battery','network','power')]:
         detail=open_detail(open_quick(s,first),page)
         x,y,_,_=detail.bands[-2]
         detail.click(x+round(33*detail.k),y+round(34*detail.k))
-        main=quick_panel('return from '+page+' to quick settings',236)
+        main=quick_panel('return from '+page+' to quick settings',296)
         s=close_quick(main,last)
     s=close_quick(open_quick(s,'battery'),'network')
     s=close_quick(open_quick(s,'network/speaker seam'),'speaker/battery seam')

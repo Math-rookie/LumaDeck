@@ -36,6 +36,8 @@ pub struct Sound {
     /// Id of the output in use; empty when there is none.
     pub device: String,
     pub devices: Vec<Device>,
+    pub input: String,
+    pub inputs: Vec<Device>,
     pub sessions: Vec<Session>,
     /// The program that `SessionStep` was just for, and how loud it is now.
     pub stepped: Option<(String, f32)>,
@@ -50,6 +52,7 @@ pub enum Cmd {
     Chime,
     ToggleMute,
     Device(String),
+    Input(String),
     Session(String, f32),
     /// Change the volume of one app by hundredths.
     SessionStep(String, i32),
@@ -141,9 +144,9 @@ impl IAudioSessionEvents_Impl for Listener_Impl {
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
-fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
+fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Device>> {
     unsafe {
-        let c = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let c = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         let mut out = vec![];
         for i in 0..c.GetCount()? {
             let d = c.Item(i)?;
@@ -360,12 +363,15 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
             match &next {
-                Cmd::Device(id) => {
-                    if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
-                        // The output picker must not move a separately configured call device.
-                        for role in [eConsole, eMultimedia] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+                Cmd::Device(id) | Cmd::Input(id) => {
+                    let flow = if matches!(next, Cmd::Input(_)) { eCapture } else { eRender };
+                    if devices(&e, flow).is_ok_and(|ds| ds.iter().any(|d| d.id == *id)) {
+                        if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
+                            let id = HSTRING::from(id);
+                            // The output picker must not move a separately configured call device.
+                            for role in [eConsole, eMultimedia] {
+                                let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+                            }
                         }
                     }
                 }
@@ -392,8 +398,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     let _ = v.SetMute(*mute, std::ptr::null());
                 }
             }
-            let quiet = if listen { out(&muted()) } else { last.quiet };
-            let mut now = Sound { device: id, devices: devices(&e).unwrap_or_default(), quiet, stepped, ..Default::default() };
+            let quiet = listen.then(|| out(&muted())).flatten();
+            let input = if listen { e.GetDefaultAudioEndpoint(eCapture, eMultimedia).ok().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default() } else { String::new() };
+            let captures = if listen { devices(&e, eCapture).unwrap_or_default() } else { Vec::new() };
+            let mut now = Sound { device: id, devices: devices(&e, eRender).unwrap_or_default(), input, inputs: captures, quiet, stepped, ..Default::default() };
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());

@@ -17,7 +17,7 @@ use smooth_core::config::{
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
-use smooth_core::jumps::{has_recent, Group};
+use smooth_core::jumps::Group;
 use smooth_core::lyrics::{self, Song};
 use smooth_core::release::Memory;
 use smooth_core::stash::StashKind;
@@ -104,6 +104,8 @@ pub enum Tick {
     Blinks,
     /// What was plugged in has had time to get its letter.
     Drives,
+    TrayNotice,
+    TrayReply,
     Reveal,
     /// A finger has rested long enough to mean the right button.
     Hold,
@@ -278,6 +280,7 @@ pub struct App {
     pub switched: u32,
     /// The speaker panel starts the radio, display and playback workers on first use.
     quick_started: bool,
+    schemes_started: bool,
     timers: Vec<(Tick, Instant)>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
@@ -297,6 +300,8 @@ pub struct App {
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Another program's file or text hangs on it, over our windows.
     pub dropping: bool,
+    pub file_hover: Option<(isize, crate::input::Reach, u32)>,
+    pub pending_tray: Option<(u32, crate::acts::At)>,
     /// The list whose edge it is at.
     pub edge: Option<(isize, Slot)>,
     /// The window that is shown whole while pointing at its preview, or 0 for the desktop.
@@ -471,7 +476,14 @@ pub(crate) fn setup_quick_fixture(st: &mut State) {
     st.dock_sound = Some((35, false));
     st.dock_online = Some(os::dock_status::Network::wired_online());
     st.screens = vec![power::Screen { monitor: st.monitor, level: 0.6 }];
+    st.mode = Some(power::Mode::Balanced);
+    st.night = Some(false);
+    st.plans = vec![power::Plan { id: 1, name: "平衡".into(), active: true }];
     st.sound = audio::Sound {
+        input: "input".into(),
+        quiet: Some(false),
+        inputs: vec![audio::Device { id: "input".into(), name: "测试麦克风".into(), ..Default::default() }],
+        sessions: vec![audio::Session { exe: String::new(), volume: 0.4, muted: false, playing: true }],
         device: "speakers".into(),
         volume: 0.35,
         devices: vec![audio::Device { id: "speakers".into(), name: "扬声器".into(), headphones: false }, audio::Device { id: "headphones".into(), name: "蓝牙耳机".into(), headphones: true }],
@@ -544,6 +556,7 @@ impl App {
             dirty: topic::ALL,
             switched: 0,
             quick_started: false,
+            schemes_started: false,
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
@@ -558,6 +571,8 @@ impl App {
             hover: None,
             edge: None,
             dropping: false,
+            file_hover: None,
+            pending_tray: None,
             peeked: None,
             pointer: None,
             last: (0, 0),
@@ -650,7 +665,20 @@ impl App {
                 win::send_ai(Event { provider: Provider::Gemini, status }, false);
             });
         }
-        tray::start_accessible(a.link.post(Msg::Tray));
+        if a.quick_fixture() {
+            a.st.tray = (1..=5)
+                .map(|uid| {
+                    let mut icon = tray::Icon::default();
+                    icon.uid = uid;
+                    icon.tip = format!("测试 {uid}");
+                    icon.pin_key = format!("accessible:mock{uid}:0");
+                    icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+                    icon
+                })
+                .collect();
+        } else {
+            tray::start_accessible(a.link.post(Msg::Tray));
+        }
         wins::watch(a.link.post(Msg::Windows));
         wins::watch_xbox(a.link.post(Msg::Xbox));
         os::apps::watch(a.link.post(|()| Msg::AppsChanged));
@@ -1155,6 +1183,10 @@ impl App {
                     self.after(Tick::Apps, ms);
                 }
             }
+            Tick::Night if self.quick_started && self.panel() == Some(&What::Widget(Island::Status)) => {
+                self.st.night = os::night::get();
+                self.dirty |= topic::POWER;
+            }
             Tick::Files | Tick::Towns | Tick::Rescan | Tick::Night => {}
             Tick::Devices => {
                 if !self.showing_devices() {
@@ -1186,6 +1218,15 @@ impl App {
             // Not while Explorer still has a screen to go.
             Tick::Rooms => {}
             Tick::Drives => self.look_for_drives(),
+            Tick::TrayReply => {
+                if let Some((uid, at)) = self.pending_tray.take() {
+                    self.background_menu(uid, at);
+                }
+            }
+            Tick::TrayNotice => {
+                self.st.tray_notice = None;
+                self.dirty |= topic::TRAY;
+            }
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
@@ -1459,13 +1500,13 @@ impl App {
     }
     /// See what is plugged in, if anybody wants to know.
     fn look_for_drives(&self) {
-        if self.st.cfg.quick.drives {
+        if self.st.cfg.quick.drives && !self.quick_fixture() && self.panel() == Some(&What::Widget(Island::Tray)) {
             jobs::drives(&self.link);
         }
     }
     /// See what the window in front is typed into with, if anybody can see the answer.
     pub fn look_at_keyboard(&mut self) {
-        let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
+        let on = self.st.cfg.status.keyboard != Shows::Never && !self.quick_fixture() && self.st.cfg.general.fusion != smooth_core::config::FusionLayout::Top;
         let seen = on && self.visible && !self.game;
         let two_ways = self.st.keyboard.layouts.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
         keys::LANGUAGE.store(seen as u8 + (seen && two_ways) as u8, Relaxed);
@@ -1482,7 +1523,7 @@ impl App {
             self.ask_keyboard(keyboard::Ask::Look(window));
         }
     }
-    fn ask_keyboard(&mut self, a: keyboard::Ask) {
+    pub(crate) fn ask_keyboard(&mut self, a: keyboard::Ask) {
         let to = self.to.keyboard.get_or_insert_with(|| keyboard::start(self.link.post(Msg::Keyboard)));
         let _ = to.send(a);
     }
@@ -1668,15 +1709,30 @@ impl App {
                 self.after(Tick::Windows, 40);
             }
             "closed" => {
+                self.st.pick_rule = false;
                 self.classic.settings_hwnd = None;
                 self.after(Tick::Windows, 40);
                 return;
             }
             _ if self.classic.settings_hwnd.is_some() => {
                 let Some((key, raw)) = line.split_once(' ') else { return };
+                if key == "import-profile" {
+                    let mut ok = false;
+                    if let Some(next) = crate::portable::ProfileFile::import(&self.st, raw) {
+                        self.save_now();
+                        if crate::portable::replace(&util::data_dir(), &self.st.cfg, &next).is_ok() {
+                            self.set(move |c| *c = next);
+                            self.classic.update_settings(&self.st);
+                            ok = true;
+                        }
+                    }
+                    self.classic.import_result(ok);
+                    return;
+                }
                 let Ok(value) = raw.parse::<i32>() else { return };
                 match crate::deck_settings::action(&self.st, key, value) {
                     Some(Act::Set(change)) => return self.set(|c| change(c)),
+                    Some(Act::ChooseRule(show)) => self.st.pick_rule = show,
                     Some(Act::SmartDock) => return self.set_immersion(value == 1),
                     Some(Act::Autostart(on)) => self.apply_autostart(on),
                     Some(Act::Quit) => {
@@ -1942,7 +1998,7 @@ impl App {
                 self.dirty |= topic::SEARCH;
             }
             Msg::Documents(turn, files) => {
-                if jobs::DOCUMENTS.counts(turn) && self.shown.menu.is_some() && !files.is_empty() {
+                if jobs::DOCUMENTS.counts(turn) && st.cfg.bar.jumps && matches!(self.shown.menu.as_ref().map(|p| &p.what), Some(What::Menu(Menu::App(_) | Menu::One(..)))) && !files.is_empty() {
                     st.jumps.insert(0, Group { title: tr("Recent").into(), jumps: smooth_core::jumps::documents(files) });
                     self.dirty |= topic::VIEW;
                 }
@@ -2069,18 +2125,20 @@ impl App {
             Msg::Drives(d) => {
                 if self.st.drives != d {
                     self.st.drives = d;
-                    self.dirty |= topic::POWER;
+                    self.dirty |= topic::TRAY | topic::VIEW;
                 }
             }
             Msg::Ejected(d, done) => {
                 self.st.ejecting.retain(|n| *n != d.number);
-                self.dirty |= topic::POWER;
-                if done {
-                    self.st.drives.retain(|x| x.number != d.number);
-                    self.say(tr("Safe to remove"), &d.name());
+                self.dirty |= topic::TRAY | topic::VIEW;
+                let label = d.disks.iter().map(|disk| format!("{}:", disk.letter)).collect::<Vec<_>>().join(" ");
+                self.st.tray_notice = Some(if done {
+                    self.st.drives.retain(|x| !x.same(&d));
+                    format!("{label} 已安全弹出")
                 } else {
-                    self.say(tr("Could not be ejected"), &tr("Something on {} may still be open").replace("{}", &d.name()));
-                }
+                    format!("{label} 无法弹出，请检查占用")
+                });
+                self.after(Tick::TrayNotice, 7000);
                 self.after(Tick::Drives, 500);
             }
             Msg::Recycled(what) => self.say(tr("Moved to the Recycle Bin"), &what),
@@ -2333,6 +2391,7 @@ impl App {
         self.after(Tick::Display, 2000);
     }
     pub fn start_over(&mut self) {
+        self.audio_page(None);
         self.end_peek();
         (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
         self.st.keys = None;
@@ -2644,10 +2703,23 @@ impl App {
                 // A restored editor on top of a maximized browser keeps the Dock visible.
                 // A shell popup or our own menu keeps the underlying app's classification.
                 let foremost = if self.immersion.fixture { crate::immersion::fixture_window().and_then(kind) } else { (!behind.contains(&front)).then(|| kind(front)).flatten() };
-                let mode = crate::immersion::classify(foremost, || in_sight(&self.st.wins, &behind).filter(|w| w.monitor == s.m.id).find_map(|w| kind(w.hwnd)));
+                let mut owner = front;
+                let mode = crate::immersion::classify(foremost, || {
+                    in_sight(&self.st.wins, &behind).filter(|w| w.monitor == s.m.id).find_map(|w| {
+                        let state = kind(w.hwnd)?;
+                        owner = w.hwnd;
+                        Some(state)
+                    })
+                });
+                let rules = &self.st.cfg.general.dock_rules;
+                let rule = if rules.is_empty() || self.immersion.fixture {
+                    0
+                } else {
+                    self.st.wins.iter().find(|w| w.hwnd == owner && w.monitor == s.m.id).and_then(|w| crate::immersion::program(&w.exe)).and_then(|exe| rules.get(&exe)).copied().unwrap_or_default()
+                };
                 if self.xbox || scaled.contains(&s.m.id) || mode == Fullscreen {
                     covered.push(s.m.id);
-                } else if mode == Maximized {
+                } else if crate::immersion::hide_for(mode, rule) {
                     self.reached.push(s.m.id);
                 }
                 continue;
@@ -2915,6 +2987,7 @@ impl App {
         }
         if what == What::Widget(Island::Tray) {
             self.sync_trial_bar();
+            self.after(Tick::Drives, 30);
             tray::refresh_accessible();
         }
         if matches!(self.grab, crate::input::Grab::Launcher { .. } | crate::input::Grab::Start { .. }) || self.holding_tray() {
@@ -2948,7 +3021,7 @@ impl App {
                 return Some(s.island(island).unwrap_or_else(|| s.anchor(&self.st)));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
-            let target = if matches!(what, What::Quick(Quick::Sound | Quick::Bluetooth)) { &What::Widget(Island::Status) } else { &what };
+            let target = if matches!(what, What::Quick(Quick::Sound | Quick::Bluetooth | Quick::Levels | Quick::Inputs | Quick::Power)) { &What::Widget(Island::Status) } else { &what };
             let Some(bar) = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill))) else { return Some(s.anchor(&self.st)) };
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
@@ -3034,11 +3107,29 @@ impl App {
             let _ = self.to.audio.send(audio::Cmd::Refresh);
             let _ = self.to.net.send(net::Cmd::Refresh);
         }
+        self.st.night = os::night::get();
         self.refresh_brightness();
+    }
+    // Enrol only for the currently visible audio page. A return, direct switch
+    // and an outside click all release the streams and their cached lists.
+    fn audio_page(&mut self, w: Option<&What>) {
+        if !self.quick_started {
+            return;
+        }
+        let mix = matches!(w, Some(What::Quick(Quick::Levels)));
+        let mic = matches!(w, Some(What::Quick(Quick::Inputs)));
+        if self.st.mixer != mix {
+            self.st.mixer = mix;
+            let _ = self.to.audio.send(audio::Cmd::Watch(mix));
+        }
+        if mic || self.st.mic_page {
+            self.st.mic_page = mic;
+            let _ = self.to.audio.send(audio::Cmd::WatchMicrophones(mic));
+        }
     }
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
-        self.st.mixer = false;
+        self.audio_page(Some(w));
         match w {
             What::Start => {
                 self.st.start_folder = None;
@@ -3062,6 +3153,13 @@ impl App {
             What::Quick(Quick::Bluetooth) if self.quick_started => {
                 let _ = self.to.net.send(net::Cmd::Refresh);
                 self.device_came(0);
+            }
+            What::Quick(Quick::Power) if self.quick_started => {
+                if !self.schemes_started {
+                    self.to.power = power::schemes(self.link.post(Msg::Schemes));
+                    self.schemes_started = true;
+                }
+                let _ = self.to.power.send(power::Pick::Refresh);
             }
             What::Quick(Quick::Sound) if self.quick_started => {
                 let _ = self.to.audio.send(audio::Cmd::Refresh);
@@ -3090,6 +3188,7 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.pending_tray = None;
         self.end_peek();
         if matches!(self.grab, crate::input::Grab::Launcher { .. } | crate::input::Grab::Start { .. }) || self.holding_tray() {
             win::capture(None);
@@ -3099,6 +3198,7 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        self.audio_page(None);
         self.cover();
         match p.what {
             What::Switcher => self.clear_switch(),
@@ -3164,6 +3264,8 @@ impl App {
     }
     pub fn close_menu(&mut self) {
         if self.shown.menu.take().is_some() {
+            jobs::DOCUMENTS.next();
+            self.st.jumps.clear();
             self.show_focus(None);
             self.dirty |= topic::VIEW;
         }
@@ -3184,8 +3286,8 @@ impl App {
         // What was asked for another menu does not belong into this one.
         jobs::DOCUMENTS.next();
         if let What::Menu(Menu::App(id) | Menu::One(id, _)) = &what {
-            self.st.jumps = if self.st.cfg.bar.jumps { smooth_platform::jumps::read(id) } else { vec![] };
-            if self.st.cfg.bar.jumps && !has_recent(&self.st.jumps) && self.st.app(id).is_some() && smooth_platform::apps::opens_files(id) {
+            self.st.jumps.clear();
+            if self.st.cfg.bar.jumps && !self.quick_fixture() && !id.is_empty() {
                 jobs::documents(&self.link, id.clone());
             }
         }
@@ -3223,7 +3325,7 @@ impl App {
     /// Whether this is already open, in any of its variants.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
         self.shown.panel.as_ref().is_some_and(|p| {
-            let detail = matches!((&p.what, w), (What::Quick(Quick::Sound | Quick::Bluetooth), What::Widget(Island::Status)));
+            let detail = matches!((&p.what, w), (What::Quick(Quick::Sound | Quick::Bluetooth | Quick::Levels | Quick::Inputs | Quick::Power), What::Widget(Island::Status)));
             p.monitor == monitor && (detail || p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_))))
         })
     }
@@ -3456,6 +3558,19 @@ impl App {
     }
     fn tray(&mut self, e: tray::Event) {
         match e {
+            tray::Event::MenuResult(uid, opened) => {
+                if let Some((_, at)) = self.pending_tray.filter(|(id, _)| *id == uid) {
+                    self.pending_tray = None;
+                    self.cancel(Tick::TrayReply);
+                    if self.shown.menu.is_none() && self.panel() == Some(&What::Widget(Island::Tray)) {
+                        if opened {
+                            self.close(false);
+                        } else {
+                            self.background_menu(uid, at);
+                        }
+                    }
+                }
+            }
             tray::Event::Icons(mut v) => {
                 v.retain(|icon| tray::is_accessible(icon) || tray::shortcut_path(icon).is_some());
                 if self.holding_tray() && !same_tray_buttons(&self.st.tray, &v) {
@@ -3634,6 +3749,9 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.general.dock_rules != now.general.dock_rules {
+            self.look_around();
+        }
         if self.st.installed && was.general.smart_immersion != now.general.smart_immersion {
             self.request_immersion(now.general.smart_immersion);
         }
@@ -3732,7 +3850,7 @@ impl App {
             self.later(Tick::Calendars, 0);
         }
         // This build never starts a notification listener, even after a configuration reload.
-        if was.status.keyboard != now.status.keyboard {
+        if was.status.keyboard != now.status.keyboard || was.general.fusion != now.general.fusion {
             self.look_at_keyboard();
         }
         if (was.search.folders, was.search.apps_as) != (now.search.folders, now.search.apps_as) {

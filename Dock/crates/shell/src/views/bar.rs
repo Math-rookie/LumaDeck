@@ -910,7 +910,7 @@ fn dashboard_room(st: &State, ctx: Ctx) -> f32 {
     if st.cfg.general.fusion == FusionLayout::Merged {
         // Keep the overview the same size on either side of a snap. Reserve
         // the widest status readout (including a twelve-hour clock).
-        let max_status = TRAY_WIDTH + STATUS_GAP + STATUS_CELL * 4.0 + 88.0;
+        let max_status = TRAY_WIDTH + STATUS_GAP + STATUS_CELL * (5.0 + st.pinned_indices().len() as f32) + 88.0;
         let status = side_limit(st, ctx).min(max_status);
         let room = ctx.w - 2.0 * crate::layout::SIDE_INSET - dock_base(st, ctx) - SLOT;
         let launcher = (room - 2.0 * status - crate::layout::GAP).min(room * 0.5);
@@ -951,6 +951,26 @@ pub(super) fn dock_network_status(st: &State, c: &Palette) -> (char, Color, Stri
     (glyph, ink, n.label())
 }
 
+pub(super) fn status_pins(st: &State, ctx: Ctx) -> Vec<usize> {
+    if st.cfg.bar.tray_pins.is_empty() {
+        return vec![];
+    }
+    let mut pins = st.pinned_indices();
+    // Keep the full quick group, clock and IME available first. Overflow remains in the popup.
+    let shows = |s| st.cfg.status.shows(s);
+    let mut left = side_limit(st, ctx) - TRAY_WIDTH - STATUS_GAP;
+    if shows(Symbol::Clock) {
+        left -= if st.h24() { 76.0 } else { 88.0 };
+    }
+    for visible in [shows(Symbol::Sound), shows(Symbol::Network), shows(Symbol::Battery) && st.battery.is_some(), st.cfg.general.input_status && st.keyboard.layout().is_some()] {
+        if visible {
+            left -= STATUS_CELL;
+        }
+    }
+    pins.truncate((left / STATUS_CELL).floor().max(0.) as usize);
+    pins
+}
+
 fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let merged = st.cfg.general.fusion == FusionLayout::Merged && dashboard_room(st, ctx) >= dashboard_clock_width(st) + 15.0;
@@ -968,11 +988,20 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
     let clock = reserve(Symbol::Clock, clock_width);
     let network = reserve(Symbol::Network, STATUS_CELL);
     let battery = st.battery.as_ref().filter(|_| reserve(Symbol::Battery, STATUS_CELL));
-    let show_percent = battery.is_some() && room >= STATUS_CELL;
+    let keyboard = st.keyboard.layout().filter(|_| st.cfg.general.input_status && room >= STATUS_CELL);
+    let pins = status_pins(st, ctx);
+    room -= pins.len() as f32 * STATUS_CELL;
+    let show_percent = battery.is_some() && room >= STATUS_CELL * if keyboard.is_some() { 2.0 } else { 1.0 };
 
     let margin = (TRAY_WIDTH - STATUS_CELL) * 0.5;
     f.gap(margin);
+    for i in pins {
+        f.add(STATUS_CELL, |ui, r| super::quick::status_icon(ui, i, r));
+    }
     f.add(STATUS_CELL, |ui, r| {
+        if st.tray_drag.is_some() {
+            ui.chosen(r.inset(1., 4.), 10., 0.3);
+        }
         ui.p.icon(g::UP, r, 15.0, c.text);
         if st.tray_attention {
             super::quick::tray_dot(ui, r.cx() + 10.0, r.cy() - 8.0);
@@ -980,6 +1009,21 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
         let detail = if st.tray_attention { "有应用需要注意" } else { "查看后台应用" };
         status_spot(ui, r, "系统托盘", Act::Toggle(What::Widget(Island::Tray)), detail.into(), format!("系统托盘 · {detail}"));
     });
+    if let Some(layout) = keyboard {
+        f.add(STATUS_CELL, |ui, r| {
+            let sign = st.keyboard.sign.unwrap_or(match layout.language.as_str() {
+                "en" => "英",
+                "zh" => "ZH",
+                _ => &layout.short,
+            });
+            ui.center(sign, r, 13., 600, c.text);
+            let hint = if st.keyboard.refused { "未能切换，请右键选择输入法" } else { "点击切换，右键选择输入法" };
+            let spot = ui.spot(r.inset(1., 3.), "输入法", 11., Act::SwitchInput);
+            spot.alt = Act::Open(What::Menu(Menu::Keyboard));
+            spot.detail = format!("{} · {sign}", layout.name);
+            spot.tip = Some(format!("{}\n{hint}", spot.detail));
+        });
+    }
     if network || sound || battery.is_some() || clock {
         f.add(STATUS_GAP, |ui, r| ui.p.fill(r.center(1.0, 19.0), 0.5, c.track));
     }
@@ -1590,6 +1634,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn luma_ime_toggle_is_separate_from_tray_and_quick_group() {
+        use super::*;
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.for_preview();
+        let ctx = screen(900.);
+        let gfx = smooth_compose::Gfx::fonts().unwrap();
+        let easel = Easel::new();
+        let base = size(&st, &gfx, ctx, Island::Status);
+        st.keyboard.id = 0x804;
+        st.keyboard.layouts.push(smooth_core::keyboard::Layout { id: 0x804, name: "中文输入法".into(), language: "zh".into(), ..Default::default() });
+        for label in ["英", "中"] {
+            st.keyboard.sign = Some(label);
+            let dim = size(&st, &gfx, ctx, Island::Status);
+            assert_eq!(dim.0, base.0 + 32.);
+            let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
+            assert_eq!(o.spots.len(), 4);
+            assert!(matches!(o.spots[1].act, Act::SwitchInput));
+            assert!(matches!(o.spots[1].alt, Act::Open(What::Menu(Menu::Keyboard))));
+            assert!(o.spots[1].detail.ends_with(label));
+            assert!(o.spots[1].r.right() <= o.spots[2].r.x);
+            assert!(matches!(o.spots[2].act, Act::Toggle(What::Widget(Island::Status))));
+        }
+        st.cfg.general.input_status = false;
+        assert_eq!(size(&st, &gfx, ctx, Island::Status), base);
+    }
     #[test]
     fn luma_status_slots_follow_power_calendar_and_display_preferences() {
         use super::*;

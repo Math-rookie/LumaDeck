@@ -1,7 +1,10 @@
 //! LumaDeck uses only the accessibility client below. It leaves Explorer in charge
 //! of the notification area and never starts the upstream tray host.
 mod accessible;
+mod quit;
 pub use accessible::{chat_absent_after, refresh_accessible, start_accessible, stop_accessible};
+pub use accessible::{has_overflow, open_overflow, request_menu};
+pub use quit::{exit_target, request_exit, ExitTarget};
 
 use crate::image::{self, Pixels};
 use crate::util::{hwnd, id, text};
@@ -35,6 +38,8 @@ pub struct Icon {
     version: u32,
     accessible: Option<Access>,
     shortcut: Option<String>,
+    // Optional exact match for a native button. Never execute this path.
+    matched_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +55,10 @@ pub fn is_accessible(i: &Icon) -> bool {
 
 /// A running program known to Windows' notification area. This path is only
 /// a matching key, never a program to execute or an Explorer callback.
+pub fn app_path(i: &Icon) -> Option<&str> {
+    i.shortcut.as_deref().or(i.matched_path.as_deref())
+}
+
 pub fn shortcut_path(i: &Icon) -> Option<&str> {
     i.shortcut.as_deref()
 }
@@ -97,6 +106,7 @@ fn pin_key(r: &Request, by_guid: bool) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    MenuResult(u32, bool),
     Icons(Vec<Icon>),
     /// The small pictures programs put on their taskbar buttons, most often a number.
     Badges(Badges),

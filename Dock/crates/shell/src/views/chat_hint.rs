@@ -131,7 +131,7 @@ fn ai_item(ui: &mut Ui, n: crate::ai::Notice) {
     ui.p.fill(state, 12.0, tint.alpha(0.12));
     ui.center(message, state, 13.0, 600, tint);
     let prefix = if n.preview { "测试 · " } else { "" };
-    ui.spot(a, &format!("{prefix}{name} · {message}"), 20.0, Act::OpenAi(n));
+    ui.spot(a, &format!("{prefix}{name} · {message}"), 20.0, Act::OpenAi(n)).alt = Act::DismissAi(n);
 }
 pub fn draw(ui: &mut Ui, hint: Hint) {
     if let Some(n) = hint.ai {
@@ -140,6 +140,27 @@ pub fn draw(ui: &mut Ui, hint: Hint) {
 
     let count = hint.count();
     let mut index = 0;
+    for n in hint.badges.into_iter().flatten() {
+        let failed = n.event.status == crate::ai::Status::Failed;
+        let tint = if failed { rgb(0xff5367) } else { rgb(0xffc349) };
+        let a = ui.p.area();
+        let x = a.x + 8. + 37. * index as f32;
+        let icon = ui.fixed(rect(x, a.cy() - 12., 24., 24.), a);
+        let name = n.event.provider.name();
+        if let Some(im) = n.target.and_then(|w| ui.st.owner.get(&w.hwnd)).and_then(|id| ui.st.app_icon(id)).filter(visible) {
+            ui.p.image_fit(&im, icon, 1.);
+        } else {
+            ui.p.circle(icon.cx(), icon.cy(), 11.5, tint);
+            ui.center(&name[..1], icon, 13., 700, rgb(0x192337));
+        }
+        ui.p.circle(icon.right() - 1.5, icon.y + 2., 5., if ui.c.dark { rgb(0x162136) } else { Color::WHITE });
+        ui.p.circle(icon.right() - 1.5, icon.y + 2., 4., tint);
+        let label = format!("{name} · {} · 右键清除", n.event.status.label());
+        let s = ui.spot(target(ui, index, count), &label, 19., Act::OpenAi(n));
+        s.alt = Act::DismissAi(n);
+        s.tip = Some(label);
+        index += 1;
+    }
     let wechat = if hint.wechat { picture(ui.st, "wechat") } else { None };
     let qq = if hint.qq { picture(ui.st, "qq") } else { None };
     // Windows can return the same generic file icon for both clients.
@@ -170,6 +191,21 @@ mod tests {
     use crate::chat_hint::Flash;
     use crate::ui::tests::{screen, state, Easel};
 
+    #[test]
+    fn luma_ai_two_compact_notices_get_independent_actions() {
+        let mut h = Hint::default();
+        for i in 0..2 {
+            h.badges[i] = Some(crate::ai::Notice { event: crate::ai::Event::decode(i, i as isize + 1).unwrap(), target: None, serial: i as u32, preview: false });
+        }
+        assert_eq!(h.size(), (77., 40.));
+        let st = state();
+        let out = Easel::new().draw(&st, screen(1080.), h.size(), |ui| draw(ui, h));
+        assert_eq!(out.spots.len(), 2);
+        for (i, s) in out.spots.iter().enumerate() {
+            assert!(matches!(s.act,Act::OpenAi(n) if Some(n)==h.badges[i]));
+            assert!(matches!(s.alt,Act::DismissAi(n) if Some(n)==h.badges[i]));
+        }
+    }
     #[test]
     fn luma_ai_all_clients_render_only_source_and_state() {
         let mut st = state();
@@ -293,7 +329,7 @@ mod tests {
         let mut st = state();
         let easel = Easel::new();
         let flashes = [11, 12, 13, 14].map(|hwnd| Flash { hwnd, pid: 71 });
-        let hint = Hint { ai: None, wechat: true, qq: true, windows: flashes.map(Some), more: 3, expanded: false };
+        let hint = Hint { ai: None, badges: [None; 4], wechat: true, qq: true, windows: flashes.map(Some), more: 3, expanded: false };
         assert_eq!(hint.size(), (262.0, 40.0));
         for rtl in [false, true] {
             st.rtl = rtl;

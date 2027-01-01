@@ -57,6 +57,15 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.push(None);
             v.push(if st.pins().iter().any(|p| p == id) { i(g::UNPIN, "从 Dock 取消固定", Act::Unpin(id.clone())) } else { i(g::PIN, "固定到 Dock", Act::Pin(id.clone())) });
             v.push(i(g::HIDE, "在 Dock 中隐藏", Act::HideApp(id.clone())));
+            if st.cfg.bar.jumps {
+                let recent: Vec<_> = st.jumps.iter().flat_map(|g| &g.jumps).filter(|j| j.exe.is_empty() && !j.label.is_empty()).take(5).collect();
+                if !recent.is_empty() {
+                    v.extend([None, says(NOTE, "最近使用".into())]);
+                    for j in recent {
+                        v.push(i(g::FOLDER, &j.label, Act::Recent(j.args.clone())));
+                    }
+                }
+            }
             if !st.close_targets.is_empty() {
                 let label = if st.close_targets.len() == 1 { "关闭窗口" } else { "关闭所有窗口" };
                 v.push(None);
@@ -127,6 +136,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 i(g::SETTINGS, "LumaDeck 设置", Act::Open(What::Settings(Page::General))),
                 i(g::APPS, "应用启动台", Act::Open(What::Start)),
                 i(g::HOME, "LumaDeck 主页", Act::Open(What::Home)),
+                i(g::SPEED, "任务管理器", Act::TaskManager),
                 None,
                 i(if st.smart_requested { g::CHECK } else { NONE }, if st.smart_failed { "智能沉浸模式（重试）" } else { "智能沉浸模式" }, Act::SmartDock),
                 None,
@@ -211,10 +221,20 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             };
             DateShows::ALL.iter().map(|d| line(*d)).collect()
         }
+        Menu::RemoveDisk(d) => {
+            if st.drives.iter().any(|now| now.same(d)) && !st.ejecting.contains(&d.number) {
+                vec![says(QUESTION, format!("安全弹出 {}？", d.name())), i(g::USB, "确认弹出", Act::Eject(d.number)), i(g::CLOSE, "取消", Act::None)]
+            } else {
+                vec![says(QUESTION, "设备已变化，请重新选择".into()), i(g::CLOSE, "关闭", Act::None)]
+            }
+        }
         Menu::Keyboard => {
             let now = &st.keyboard;
             let mut v: Vec<_> = now.layouts.iter().map(|l| i(if l.id == now.id { g::CHECK } else { NONE }, &l.name, Act::Keyboard(l.id))).collect();
-            v.extend([None, i(g::SETTINGS, tr("Language settings"), Act::Url("ms-settings:regionlanguage".into()))]);
+            if now.id & 0x3ff == 4 {
+                v.push(i(g::CHECK, "切换中英文", Act::SwitchInput));
+            }
+            v.extend([None, i(g::SETTINGS, "语言和键盘设置", Act::Url("ms-settings:regionlanguage".into()))]);
             v
         }
         Menu::AtRest => {
@@ -282,6 +302,33 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             vec![says(QUESTION, title.into()), says(NOTE, "请先保存正在编辑的文件。".into()), None, i(g::CLOSE, "取消", Act::None), bad(glyph, confirm, Act::ConfirmSession(*action, *opened))]
         }
         Menu::PowerError => vec![says(QUESTION, "Windows 未能执行该操作".into()), i(g::CLOSE, "关闭", Act::None)],
+        Menu::Background(uid, target) => {
+            let Some((index, icon)) = st.tray.iter().enumerate().find(|(_, i)| i.uid == *uid && i.available()) else {
+                return vec![says(QUESTION, "应用已离开托盘".into()), i(g::CLOSE, "关闭", Act::None)];
+            };
+            let mut lines = vec![says(QUESTION, icon.tip.clone())];
+            if !icon.pin_key.is_empty() {
+                let key = icon.pin_key.clone();
+                let pinned = st.cfg.bar.tray_pins.iter().any(|p| tray_order_key(p) == tray_order_key(&key));
+                let drag = TrayDrag { key, pinned, to: if pinned { smooth_core::config::TrayDrop::Out } else { smooth_core::config::TrayDrop::Pin(None) } };
+                lines.push(i(g::PIN, if pinned { "取消固定到状态栏" } else { "固定到状态栏" }, Act::Set(std::rc::Rc::new(move |cfg| drag.local_pin(&mut cfg.bar)))));
+            }
+            if smooth_platform::tray::is_accessible(icon) || st.tray_app(index).is_some() {
+                lines.push(i(g::WINDOW, "打开应用", Act::OpenBackground(*uid)));
+            }
+            if smooth_platform::tray::has_overflow() {
+                lines.push(i(g::UP, "打开 Windows 托盘", Act::NativeOverflow(*uid)));
+            }
+            if let Some(target) = target {
+                lines.push(i(g::CLOSE, if target.explicit() { "退出应用" } else { "请求退出应用" }, Act::ExitBackground(*uid)));
+                if !target.explicit() {
+                    lines.push(says(NOTE, "应用可能按自身设置收回托盘".into()));
+                }
+            } else {
+                lines.push(says(NOTE, "请在应用内选择退出".into()));
+            }
+            lines
+        }
         Menu::Tray(pid, key) => {
             let (glyph, label) = if st.cfg.bar.tray_pins.contains(key) { (g::UNPIN, tr("Unpin from the bar")) } else { (g::PIN, tr("Pin to the bar")) };
             let mut rows = vec![i(glyph, label, super::quick::toggle_pin(key.clone())), i(g::HIDE, tr("Hide this icon"), super::quick::toggle_hidden(key.clone()))];
@@ -459,6 +506,45 @@ mod tests {
     }
 
     #[test]
+    fn luma_tray_backup_never_offers_a_force_quit_or_targets_a_replacement() {
+        let mut st = with_windows();
+        let ctx = crate::ui::tests::screen(1080.);
+        let mut icon = smooth_platform::tray::Icon::default();
+        icon.uid = 87;
+        icon.tip = "Fixture".into();
+        icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        st.tray.push(icon);
+        let m = Menu::Background(87, None);
+        let labels = |st: &State| items(st, ctx, &m).into_iter().flatten().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(&st), ["Fixture", "请在应用内选择退出"]);
+        st.tray[0].uid = 88;
+        assert_eq!(labels(&st), ["应用已离开托盘", "关闭"]);
+    }
+    #[test]
+    fn luma_removal_requires_current_device_and_recent_items_never_run_commands() {
+        let mut st = with_windows();
+        let ctx = crate::ui::tests::screen(1080.);
+        let d = smooth_platform::drives::Drive { identity: "original".into(), number: 7, disks: vec![] };
+        st.drives.push(d.clone());
+        let m = Menu::RemoveDisk(d);
+        assert!(items(&st, ctx, &m).iter().flatten().any(|i| matches!(i.act, Act::Eject(7))));
+        st.drives[0].identity = "replaced".into();
+        assert!(!items(&st, ctx, &m).iter().flatten().any(|i| matches!(i.act, Act::Eject(_))));
+        let m = Menu::App("Notes".into());
+        let mut docs = smooth_core::jumps::documents(vec![r"C:\A\Report.pdf".into(), r"C:\B\Report.pdf".into()]);
+        docs.push(smooth_core::jumps::Jump { label: "Other".into(), exe: "program.exe".into(), args: "/exit".into() });
+        st.jumps = vec![smooth_core::jumps::Group { title: "recent".into(), jumps: docs }];
+        st.cfg.bar.jumps = true;
+        let rows = items(&st, ctx, &m);
+        let recent: Vec<_> = rows.iter().flatten().filter(|i| matches!(i.act, Act::Recent(_))).collect();
+        assert_eq!(recent.len(), 2);
+        assert_ne!(recent[0].label, recent[1].label);
+        st.cfg.bar.jumps = false;
+        assert!(!items(&st, ctx, &m).iter().flatten().any(|i| matches!(i.act, Act::Recent(_))));
+        assert!(items(&st, ctx, &Menu::Bar).iter().flatten().any(|i| matches!(i.act, Act::TaskManager)));
+    }
+
+    #[test]
     fn luma_close_menu_matches_the_icon_scope_and_has_a_separate_last_row() {
         let mut st = with_windows();
         let ctx = crate::ui::tests::screen(1080.0);
@@ -526,7 +612,10 @@ mod tests {
         assert_eq!(home.label, "LumaDeck 主页");
         assert_eq!(home.glyph, g::HOME);
         let actions: Vec<_> = rows.into_iter().map(|row| row.map(|item| item.act)).collect();
-        assert!(matches!(&actions[..], [Some(Act::Open(What::Settings(Page::General))), Some(Act::Open(What::Start)), Some(Act::Open(What::Home)), None, Some(Act::SmartDock), None, Some(Act::Quit)]));
+        assert!(matches!(
+            &actions[..],
+            [Some(Act::Open(What::Settings(Page::General))), Some(Act::Open(What::Start)), Some(Act::Open(What::Home)), Some(Act::TaskManager), None, Some(Act::SmartDock), None, Some(Act::Quit)]
+        ));
     }
     #[test]
     fn luma_smart_dock_checkmark_is_session_only() {
@@ -560,7 +649,7 @@ mod tests {
                 st.cfg.general.classic_island = classic;
                 let choices = items(&st, crate::ui::tests::screen(1080.0), &Menu::Bar);
                 let labels: Vec<_> = choices.iter().flatten().map(|i| i.label.as_str()).collect();
-                assert_eq!(labels, ["LumaDeck 设置", "应用启动台", "LumaDeck 主页", "智能沉浸模式", "退出 LumaDeck"]);
+                assert_eq!(labels, ["LumaDeck 设置", "应用启动台", "LumaDeck 主页", "任务管理器", "智能沉浸模式", "退出 LumaDeck"]);
             }
         }
     }

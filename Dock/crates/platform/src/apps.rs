@@ -809,6 +809,15 @@ fn forget(dir: &Path, path: &str) {
         let _ = std::fs::remove_file(f);
     }
 }
+/// The Explorer jump list can omit folders. Only read the targets of a
+/// bounded number of the newest Windows shortcuts, never execute a link.
+pub(crate) fn recent_directories() -> Vec<String> {
+    let Some(dir) = recent_dir() else { return vec![] };
+    let mut links: Vec<_> = recent_links(&dir).filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect();
+    links.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+    links.into_iter().take(24).filter_map(|(_, p)| link_target(&p.to_string_lossy())).collect()
+}
+
 /// Recently used documents, newest first: name and full path.
 pub fn recent(max: usize) -> Vec<(String, String)> {
     let Some(dir) = recent_dir() else { return vec![] };

@@ -23,10 +23,82 @@ pub fn read(id: &str) -> Vec<Group> {
     }
 }
 /// The files Windows itself remembers for that program, the last one first. Takes a while.
+pub fn can_show_recent() -> bool {
+    for hive in [HKEY_CURRENT_USER, windows::Win32::System::Registry::HKEY_LOCAL_MACHINE] {
+        if reg_u32(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRecentDocsHistory") == Some(1)
+            || reg_u32(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRecentDocsMenu") == Some(1)
+        {
+            return false;
+        }
+    }
+    reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs") != Some(0)
+}
+
+// Only ordinary local documents or directories. Custom jump-list commands,
+// URLs, shell links and executable targets never become menu actions.
+pub fn document(path: &Path) -> bool {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "wps"
+            | "et"
+            | "dps"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "csv"
+            | "md"
+            | "txt"
+            | "rtf"
+            | "tex"
+            | "json"
+            | "xml"
+            | "log"
+            | "toml"
+            | "rs"
+            | "c"
+            | "cpp"
+            | "h"
+            | "java"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "svg"
+            | "tif"
+            | "tiff"
+            | "mov"
+            | "mkv"
+            | "mp4"
+            | "avi"
+            | "wav"
+            | "mp3"
+            | "flac"
+            | "zip"
+            | "7z"
+    )
+}
+pub fn available(path: &str) -> bool {
+    if !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]) || path[2..].contains(':') {
+        return false;
+    }
+    let p = Path::new(path);
+    p.is_dir() || document(p) && p.is_file()
+}
+
 pub fn recent(id: &str) -> Vec<String> {
     const MOST: u32 = 20;
     // "Show recently opened items" in the settings of Windows.
-    if reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs") == Some(0) {
+    if !can_show_recent() {
         return vec![];
     }
     let list = || -> Result<Vec<String>> {
@@ -41,7 +113,21 @@ pub fn recent(id: &str) -> Vec<String> {
     // Looking for one on the network or on a stick could wake something up.
     let fixed = crate::stats::fixed();
     let here = |f: &String| matches!(f.as_bytes(), [d, b':', b'\\', ..] if fixed.contains(&(d.to_ascii_uppercase() as char)));
-    list().unwrap_or_default().into_iter().filter(|f| here(f) && Path::new(f).is_file()).collect()
+    let explorer = id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER);
+    let mut items = Vec::<String>::new();
+    let mut paths = list().unwrap_or_default();
+    if explorer {
+        paths.extend(crate::apps::recent_directories());
+    }
+    for path in paths {
+        if here(&path) && available(&path) && (!explorer || Path::new(&path).is_dir()) && !items.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
+            items.push(path);
+            if items.len() == 5 {
+                break;
+            }
+        }
+    }
+    items
 }
 
 struct Reader(IStream);
@@ -184,6 +270,23 @@ mod tests {
             let mut other = file;
             other[32] ^= 1;
             assert_eq!(parse(&other), [Group::default(), Group::default()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_recent_tests {
+    use super::*;
+    #[test]
+    fn luma_recent_items_are_local_documents_not_shell_commands() {
+        for s in ["a.exe", "a.cmd", "a.ps1", "a.url", "a.js", "a.lnk", "a.msi", "x.desktop", "foo.PDF.EXE"] {
+            assert!(!document(Path::new(s)));
+        }
+        for s in ["report.PDF", "表格.xlsx", "文档.wps", "notes.txt"] {
+            assert!(document(Path::new(s)));
+        }
+        for s in ["https://example.org", r"\\server\share\a.txt", r"shell:appsFolder", "notes.txt", r"C:\notes.txt:other.pdf"] {
+            assert!(!available(s));
         }
     }
 }

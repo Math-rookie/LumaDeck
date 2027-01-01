@@ -70,6 +70,8 @@ pub enum Quick {
     Bluetooth,
     Vpn,
     Sound,
+    Inputs,
+    Levels,
     Power,
 }
 
@@ -90,6 +92,7 @@ pub enum Menu {
     System,
     Power,
     ConfirmPower(Session, Instant),
+    RemoveDisk(os::drives::Drive),
     PowerError,
     /// The languages to choose from.
     Language,
@@ -124,6 +127,7 @@ pub enum Menu {
     Sender(String, bool),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    Background(u32, Option<os::tray::ExitTarget>),
     /// The virtual desktops.
     Desktops,
     /// One from the list of those that take the most, and the question before it is ended. The list may look different by then.
@@ -248,6 +252,7 @@ pub enum Act {
     OpenFlash(crate::chat_hint::Flash),
     MoreFlashes,
     OpenAi(crate::ai::Notice),
+    DismissAi(crate::ai::Notice),
     App(String),
     /// Go to that second of the song.
     Seek(f64),
@@ -287,6 +292,9 @@ pub enum Act {
     EndProcess(u32),
     EndProgram(os::stats::Process),
     Window(isize),
+    TaskManager,
+    SwitchInput,
+    Recent(String),
     ShowDesktop,
     /// Go to that virtual desktop, or look at the windows of all of them when it is on show already.
     Desktop(usize),
@@ -370,6 +378,10 @@ pub enum Act {
     AskForget(Option<String>),
     Forget(String),
     Output(String),
+    InputDevice(String),
+    NightSettings,
+    PowerSettings,
+    MixerSettings,
     Mixer,
     Mute,
     MuteApp(String, bool),
@@ -381,8 +393,13 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    TrayBackup(usize),
+    ExitBackground(u32),
+    OpenBackground(u32),
+    NativeOverflow(u32),
     ShowTaskbar,
     SmartDock,
+    ChooseRule(bool),
     OpenNetworks,
     NetworkSettings,
     BluetoothSettings,
@@ -608,8 +625,8 @@ pub struct TrayDrag {
 }
 
 // A launcher may be replaced by its real Explorer button as soon as Windows
-// creates the overflow tree. Keep this alias local to sorting, never to clicks.
-fn tray_order_key(key: &str) -> String {
+// creates the overflow tree. Alias for sorting and visual pins only, never for routing clicks.
+pub(crate) fn tray_order_key(key: &str) -> String {
     let Some(stem) = key.strip_prefix("running:") else { return key.to_owned() };
     let name = match stem {
         "weixin" | "wechat" => "微信",
@@ -627,6 +644,24 @@ fn tray_order_key(key: &str) -> String {
 }
 
 impl TrayDrag {
+    pub fn local_pin(&self, bar: &mut smooth_core::config::Bar) {
+        if self.key.is_empty() || matches!(self.to, TrayDrop::Keep | TrayDrop::Among(_)) {
+            return;
+        }
+        let key = tray_order_key(&self.key);
+        let before = match &self.to {
+            TrayDrop::Pin(Some(v)) => Some(tray_order_key(v)),
+            _ => None,
+        };
+        if before.as_ref() == Some(&key) {
+            return;
+        }
+        bar.tray_pins.retain(|p| tray_order_key(p) != key);
+        if matches!(self.to, TrayDrop::Pin(_)) {
+            let idx = bar.tray_pins.iter().position(|p| before.as_ref() == Some(&tray_order_key(p))).unwrap_or(bar.tray_pins.len());
+            bar.tray_pins.insert(idx, key);
+        }
+    }
     /// The pins after letting go. From the bar into a panel is off the bar as well.
     pub fn pins(&self, bar: &mut smooth_core::config::Bar) {
         let off = self.pinned && matches!(self.to, TrayDrop::Among(_));
@@ -700,6 +735,8 @@ pub struct State {
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
+    pub mic_page: bool,
+    pub pick_rule: bool,
     pub net: os::net::Net,
     pub dock_sound: Option<(u8, bool)>,
     pub dock_online: Option<os::dock_status::Network>,
@@ -718,6 +755,7 @@ pub struct State {
     /// The drives that can be pulled out, and the numbers of those that somebody wants to.
     pub drives: Vec<os::drives::Drive>,
     pub ejecting: Vec<u32>,
+    pub tray_notice: Option<String>,
     /// What the keyboard types; without any layouts while nobody wants to know.
     pub keyboard: os::keyboard::Now,
     pub keyboard_until: Option<Instant>,
@@ -936,6 +974,8 @@ impl State {
             levels: Default::default(),
             sound: Default::default(),
             mixer: false,
+            mic_page: false,
+            pick_rule: false,
             net: Default::default(),
             dock_sound: None,
             dock_online: None,
@@ -949,6 +989,7 @@ impl State {
             plans: vec![],
             drives: vec![],
             ejecting: vec![],
+            tray_notice: None,
             in_use: Default::default(),
             keyboard: Default::default(),
             keyboard_until: None,
@@ -1362,6 +1403,18 @@ impl State {
             .or_else(|| self.apps.iter().find(|a| !a.shared && !a.id.is_empty() && a.target.eq_ignore_ascii_case(path)).map(|a| a.id.clone()))
     }
 
+    pub fn pinned_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for pin in &self.cfg.bar.tray_pins {
+            let k = tray_order_key(pin);
+            if let Some(i) = self.tray.iter().position(|i| i.available() && tray_order_key(&i.pin_key) == k) {
+                if !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
     pub fn tray_icons(&self) -> Vec<usize> {
         let bar = &self.cfg.bar;
         let mut all: Vec<usize> = (0..self.tray.len()).filter(|i| self.tray[*i].available() && !bar.tray_hidden.contains(&self.tray[*i].pin_key)).collect();

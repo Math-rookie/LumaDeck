@@ -37,7 +37,7 @@ fn local_panel(w: &What) -> bool {
     matches!(
         w,
         What::Home
-            | What::Quick(Quick::Bluetooth | Quick::Sound)
+            | What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power)
             | What::Calendar
             | What::Start
             | What::StartFolder(_)
@@ -51,6 +51,7 @@ fn local_panel(w: &What) -> bool {
                     | Menu::StartApp(_)
                     | Menu::StartFolder(_)
                     | Menu::Letters
+                    | Menu::Keyboard
                     | Menu::Language
                     | Menu::Calendar
                     | Menu::SecondCalendar
@@ -82,7 +83,10 @@ fn quick_destination(panel: &What, action: &Act) -> Option<&'static str> {
         (What::Widget(Island::Network | Island::Status), Act::OpenNetworks) => Some("ms-availablenetworks:"),
         (What::Widget(Island::Network | Island::Status), Act::NetworkSettings) => Some("ms-settings:network-wifi"),
         (What::Quick(Quick::Bluetooth) | What::Widget(Island::Status), Act::BluetoothSettings) => Some("ms-settings:bluetooth"),
-        (What::Quick(Quick::Sound) | What::Widget(Island::Status), Act::SoundSettings) => Some("ms-settings:sound"),
+        (What::Quick(Quick::Levels), Act::MixerSettings) => Some("ms-settings:apps-volume"),
+        (What::Quick(Quick::Power), Act::PowerSettings) => Some("ms-settings:powersleep"),
+        (What::Widget(Island::Status), Act::NightSettings) => Some("ms-settings:nightlight"),
+        (What::Quick(Quick::Inputs | Quick::Sound) | What::Widget(Island::Status), Act::SoundSettings) => Some("ms-settings:sound"),
         (What::Widget(Island::Status), Act::DisplaySettings) => Some("ms-settings:display"),
         _ => None,
     }
@@ -99,7 +103,19 @@ fn brings_nothing(a: &Act) -> bool {
 impl App {
     // Input handling also calls these directly, without going through act().
     pub fn run_dialog(&mut self) {}
-    pub fn show_desktop(&mut self) {}
+    pub fn show_desktop(&mut self) {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER};
+        use windows::Win32::UI::Shell::{IShellDispatch4, Shell};
+        if self.quick_fixture() {
+            let _ = std::fs::write(crate::app::file("shell-action.fixture"), "desktop");
+            return;
+        }
+        unsafe {
+            if let Ok(shell) = CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) {
+                let _ = shell.ToggleDesktop();
+            }
+        }
+    }
     pub fn next_desk(&mut self, _by: isize) {}
     pub fn open_files(&mut self, _id: String, _files: Vec<String>) {}
     pub fn copy(&self, _t: &str) -> bool {
@@ -172,6 +188,17 @@ impl App {
         self.dirty |= topic::VIEW;
     }
 
+    pub(crate) fn background_menu(&mut self, uid: u32, at: At) {
+        if self.panel() != Some(&What::Widget(Island::Tray)) || self.shown.menu.is_some() || self.shown.panel.as_ref().is_none_or(|p| p.monitor != at.monitor) {
+            return;
+        }
+        let Some(i) = self.st.tray.iter().find(|i| i.uid == uid && i.available()) else {
+            return;
+        };
+        let target = smooth_platform::tray::app_path(i).filter(|p| !self.quick_fixture() && !desktop_companion(p)).and_then(smooth_platform::tray::exit_target);
+        self.open_menu(What::Menu(Menu::Background(uid, target)), at.monitor, at.x, at.y);
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         if matches!(a, Act::CloseWindow(_) | Act::CloseGroup(_)) {
             return self.request_close(a, at);
@@ -179,6 +206,128 @@ impl App {
         // Validate the source before the generic handler discards the current menu.
         if matches!(a, Act::Open(What::Menu(Menu::Power)) | Act::Session(_) | Act::ConfirmSession(..)) {
             return self.power_action(a, at);
+        }
+        let in_menu = |m: &Menu| at.slot == Slot::Menu && self.shown.menu.as_ref().is_some_and(|p| p.monitor == at.monitor && p.what == What::Menu(m.clone()));
+        if let Act::OpenBackground(uid) | Act::ExitBackground(uid) | Act::NativeOverflow(uid) = a {
+            let Some(p) = self.shown.menu.as_ref().filter(|p| at.slot == Slot::Menu && at.monitor == p.monitor) else {
+                return;
+            };
+            let What::Menu(Menu::Background(key, exit)) = &p.what else {
+                return;
+            };
+            if uid != *key || self.panel() != Some(&What::Widget(Island::Tray)) {
+                return;
+            }
+            let Some((index, icon)) = self.st.tray.iter().enumerate().find(|(_, i)| i.uid == uid && i.available()) else {
+                return self.leave_menu();
+            };
+            if matches!(a, Act::NativeOverflow(_)) {
+                self.close(false);
+                if !self.quick_fixture() {
+                    smooth_platform::tray::open_overflow();
+                }
+            } else if matches!(a, Act::ExitBackground(_)) {
+                let Some(path) = smooth_platform::tray::app_path(icon).filter(|p| !desktop_companion(p)) else {
+                    return;
+                };
+                let Some(target) = exit else {
+                    return;
+                };
+                let ok = !self.quick_fixture() && smooth_platform::tray::request_exit(path, target);
+                self.st.tray_notice = Some(if ok { "已请求退出，请留意应用提示" } else { "无法退出，请在应用内操作" }.into());
+                self.after(Tick::TrayNotice, 5000);
+                self.dirty |= topic::TRAY;
+                self.leave_menu();
+                smooth_platform::tray::refresh_accessible();
+            } else {
+                let act = if smooth_platform::tray::is_accessible(icon) {
+                    Act::Tray(index)
+                } else if let Some(id) = self.st.tray_app(index) {
+                    Act::App(id)
+                } else {
+                    return self.leave_menu();
+                };
+                self.leave_menu();
+                self.act(act, At { slot: Slot::Pop, ..at });
+            }
+            return;
+        }
+        if let Act::Open(What::Menu(Menu::RemoveDisk(d))) = &a {
+            if at.slot == Slot::Pop && self.panel() == Some(&What::Widget(Island::Tray)) && self.st.drives.iter().any(|now| now.same(d)) && !self.st.ejecting.contains(&d.number) {
+                self.open_menu(What::Menu(Menu::RemoveDisk(d.clone())), at.monitor, at.x, at.y);
+            }
+            return;
+        }
+        if let Act::Eject(number) = a {
+            let Some(p) = self.shown.menu.as_ref().filter(|p| p.monitor == at.monitor && at.slot == Slot::Menu) else {
+                return;
+            };
+            let What::Menu(Menu::RemoveDisk(d)) = &p.what else {
+                return;
+            };
+            if number != d.number || self.panel() != Some(&What::Widget(Island::Tray)) || self.st.ejecting.contains(&number) || !self.st.drives.iter().any(|now| now.same(d)) {
+                return;
+            }
+            let d = d.clone();
+            self.leave_menu();
+            self.st.tray_notice = None;
+            if self.quick_fixture() {
+                self.st.tray_notice = Some("模拟弹出，未操作实际设备".into());
+            } else {
+                self.st.ejecting.push(number);
+                crate::jobs::eject(&self.link, d);
+            }
+            self.dirty |= topic::TRAY;
+            return;
+        }
+        if let Act::Recent(path) = &a {
+            if at.slot == Slot::Menu
+                && self.shown.menu.as_ref().is_some_and(|p| p.monitor == at.monitor && matches!(p.what, What::Menu(Menu::App(_) | Menu::One(..))))
+                && self.st.cfg.bar.jumps
+                && self.st.jumps.iter().flat_map(|g| &g.jumps).any(|j| j.exe.is_empty() && j.args == *path)
+            {
+                self.leave_menu();
+                self.close(true);
+                if !self.quick_fixture() && smooth_platform::jumps::can_show_recent() && smooth_platform::jumps::available(path) {
+                    util::open(path);
+                }
+            }
+            return;
+        }
+        if matches!(a, Act::TaskManager) {
+            if in_menu(&Menu::Bar) {
+                self.leave_menu();
+                self.close(true);
+                if !self.quick_fixture() {
+                    util::open(&util::system("taskmgr.exe"));
+                } else {
+                    let _ = std::fs::write(crate::app::file("shell-action.fixture"), "manager");
+                }
+            }
+            return;
+        }
+        if matches!(a, Act::SwitchInput | Act::Keyboard(_)) || matches!(&a,Act::Url(t) if t=="ms-settings:regionlanguage") {
+            let from_menu = in_menu(&Menu::Keyboard);
+            if !(from_menu || matches!(a, Act::SwitchInput) && at.slot == Slot::Bar(Island::Status)) {
+                return;
+            }
+            let h = if self.before != 0 && (from_menu || self.panel().is_some()) { self.before } else { wins::foreground() };
+            if self.panel().is_none() {
+                self.leave_menu();
+            } else {
+                self.close(true);
+            }
+            if !self.quick_fixture() && self.st.cfg.general.input_status {
+                match a {
+                    Act::Keyboard(id) if self.st.keyboard.layouts.iter().any(|l| l.id == id) => self.type_with(h, id),
+                    Act::SwitchInput => self.ask_keyboard(smooth_platform::keyboard::Ask::Switch(h)),
+                    Act::Url(t) => {
+                        util::open(&t);
+                    }
+                    _ => {}
+                }
+            }
+            return;
         }
         // A menu is gone once something was chosen from it.
         let chosen = at.slot == Slot::Menu;
@@ -194,7 +343,13 @@ impl App {
         let done = chosen && brings_nothing(&a);
         match a {
             Act::None | Act::Slide(_) => {}
-            Act::OpenAi(n) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|h| h.ai == Some(n)) => {
+            Act::DismissAi(n) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|h| h.has_notice(n)) => {
+                if self.chat_hint.ai.dismiss(n) {
+                    self.dirty |= topic::TRAY;
+                    self.aside();
+                }
+            }
+            Act::OpenAi(n) if at.slot == Slot::Note && self.shown.chat_hint.is_some_and(|h| h.has_notice(n)) => {
                 if !self.chat_hint.ai.dismiss(n) {
                     return;
                 }
@@ -269,11 +424,11 @@ impl App {
                 self.st.close_targets = targets;
                 self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
             }
-            Act::Open(w @ What::Quick(Quick::Bluetooth | Quick::Sound)) if self.panel() == Some(&What::Widget(Island::Status)) => {
+            Act::Open(w @ What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power)) if self.panel() == Some(&What::Widget(Island::Status)) => {
                 let anchor = self.shown.panel.as_ref().map(|p| p.from);
                 self.open(w, Some(at.monitor), anchor)
             }
-            Act::Open(w @ What::Widget(Island::Status)) if matches!(self.panel(), Some(What::Quick(Quick::Bluetooth | Quick::Sound))) => {
+            Act::Open(w @ What::Widget(Island::Status)) if matches!(self.panel(), Some(What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power))) => {
                 let anchor = self.shown.panel.as_ref().map(|p| p.from);
                 self.open(w, Some(at.monitor), anchor)
             }
@@ -290,16 +445,39 @@ impl App {
                 }
             }
             Act::Close => self.close(true),
-            Act::Tray(i) | Act::TrayMenu(i) if self.panel() == Some(&What::Widget(Island::Tray)) => {
-                use smooth_platform::tray;
-                if let Some(icon) = self.st.tray.get(i).filter(|icon| icon.available() && tray::is_accessible(icon)).cloned() {
-                    let button = if matches!(a, Act::TrayMenu(_)) { tray::Click::Right } else { tray::Click::Left };
-                    let (x, y) = util::cursor();
-                    self.close(false);
-                    tray::click(&icon, button, x, y, Default::default());
+            Act::TrayMenu(i) | Act::TrayBackup(i) if at.slot == Slot::Bar(Island::Status) && self.st.pinned_indices().contains(&i) => {
+                let uid = self.st.tray[i].uid;
+                self.open(What::Widget(Island::Tray), Some(at.monitor), Some(at.from));
+                if self.st.tray.get(i).is_some_and(|icon| icon.uid == uid) {
+                    self.act(a, At { slot: Slot::Pop, ..at });
                 }
             }
-            Act::OpenNetworks | Act::NetworkSettings | Act::BluetoothSettings | Act::SoundSettings | Act::DisplaySettings if at.slot == Slot::Pop => {
+            Act::TrayMenu(i) | Act::TrayBackup(i) if at.slot == Slot::Pop && self.panel() == Some(&What::Widget(Island::Tray)) => {
+                use smooth_platform::tray;
+                if let Some(icon) = self.st.tray.get(i).filter(|i| i.available()) {
+                    let uid = icon.uid;
+                    self.pending_tray = None;
+                    if !self.quick_fixture() && matches!(a, Act::TrayMenu(_)) && tray::is_accessible(icon) && tray::request_menu(uid) {
+                        self.pending_tray = Some((uid, at));
+                        self.after(Tick::TrayReply, 1800);
+                    } else {
+                        self.background_menu(uid, at);
+                    }
+                }
+            }
+            Act::Tray(i) if (at.slot == Slot::Bar(Island::Status) && self.st.pinned_indices().contains(&i)) || (at.slot == Slot::Pop && self.panel() == Some(&What::Widget(Island::Tray))) => {
+                use smooth_platform::tray;
+                if let Some(icon) = self.st.tray.get(i).filter(|icon| icon.available() && tray::is_accessible(icon)).cloned() {
+                    let (x, y) = util::cursor();
+                    self.close(false);
+                    if !self.quick_fixture() {
+                        tray::click(&icon, tray::Click::Left, x, y, Default::default());
+                    }
+                }
+            }
+            Act::OpenNetworks | Act::NetworkSettings | Act::BluetoothSettings | Act::SoundSettings | Act::DisplaySettings | Act::NightSettings | Act::PowerSettings | Act::MixerSettings
+                if at.slot == Slot::Pop =>
+            {
                 if let Some(uri) = self.panel().and_then(|p| quick_destination(p, &a)) {
                     if !self.quick_fixture() {
                         self.close(false);
@@ -327,6 +505,68 @@ impl App {
                     } else if self.to.net.send(cmd).is_ok() && toggle {
                         // Ignore old worker snapshots until this radio request is acknowledged.
                         self.switched = self.switched.wrapping_add(1);
+                    }
+                }
+            }
+            Act::Night(on) if at.slot == Slot::Pop && self.panel() == Some(&What::Widget(Island::Status)) && self.st.night == Some(!on) => {
+                if self.quick_fixture() {
+                    self.st.night = Some(on);
+                } else {
+                    smooth_platform::night::switch(on);
+                    self.st.night = smooth_platform::night::get();
+                    if self.st.night != Some(on) {
+                        self.close(false);
+                        util::open("ms-settings:nightlight");
+                    } else {
+                        self.after(Tick::Night, 600);
+                    }
+                }
+                self.dirty |= topic::POWER;
+            }
+            Act::Mode(m) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Power)) && self.st.mode.is_some_and(|v| v != m) => {
+                if self.quick_fixture() {
+                    self.st.mode = Some(m);
+                    self.dirty |= topic::POWER;
+                } else {
+                    let _ = self.to.power.send(smooth_platform::power::Pick::Mode(m));
+                }
+            }
+            Act::Plan(id) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Power)) && self.st.plans.iter().any(|v| v.id == id && !v.active) => {
+                if self.quick_fixture() {
+                    for p in &mut self.st.plans {
+                        p.active = p.id == id;
+                    }
+                    self.dirty |= topic::POWER;
+                } else {
+                    let _ = self.to.power.send(smooth_platform::power::Pick::Plan(id));
+                }
+            }
+            Act::MuteApp(exe, mute) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Levels)) => {
+                let fixture = self.quick_fixture();
+                if let Some(s) = self.st.sound.sessions.iter_mut().find(|s| s.exe == exe && s.muted != mute) {
+                    if fixture {
+                        s.muted = mute;
+                        self.dirty |= topic::SOUND;
+                    } else {
+                        let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, mute));
+                    }
+                }
+            }
+            Act::Quiet(mute) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Inputs)) && self.st.sound.quiet == Some(!mute) => {
+                if self.quick_fixture() {
+                    self.st.sound.quiet = Some(mute);
+                    self.dirty |= topic::SOUND;
+                } else {
+                    let _ = self.to.audio.send(audio::Cmd::MuteMicrophones(mute));
+                }
+            }
+            Act::InputDevice(id) if at.slot == Slot::Pop && self.panel() == Some(&What::Quick(Quick::Inputs)) => {
+                if !id.is_empty() && id != self.st.sound.input && self.st.sound.inputs.iter().any(|d| d.id == id) {
+                    if self.quick_fixture() {
+                        self.st.sound.input = id;
+                        self.dirty |= topic::SOUND;
+                    } else {
+                        let _ = self.to.audio.send(audio::Cmd::Input(id));
                     }
                 }
             }
@@ -507,7 +747,7 @@ impl App {
         }
         self.turn_to(id, &w);
     }
-    fn open_tray_chat(&mut self, client: &str) {
+    pub(crate) fn open_tray_chat(&mut self, client: &str) {
         // Prefer the running client's genuine tray action. A fallback
         // shortcut is only an identity hint, never a command to run.
         use smooth_platform::tray;

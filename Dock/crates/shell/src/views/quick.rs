@@ -80,10 +80,33 @@ struct TrayEntry {
     app: Option<String>,
 }
 
-fn entries(st: &State) -> Vec<TrayEntry> {
+pub(super) fn status_icon(ui: &mut Ui, i: usize, r: Rect) {
+    let name = friendly_name(&tray_label(ui.st, i));
+    let icon = r.center(20., 20.);
+    let item = &ui.st.tray[i];
+    let key = item.pin_key.clone();
+    if let Some(Some(image)) = ui.st.icons.borrow().get(&format!("tray:{i}")) {
+        ui.p.image_fit(image, icon, 1.);
+    } else {
+        letter(ui.p, &ui.c, &name, icon);
+    }
+    if ui.st.tray_alert(i) {
+        tray_dot(ui, icon.right(), icon.y + 1.);
+    }
+    let (left, right, _) = tray_actions(&TrayEntry { index: i, app: ui.st.tray_app(i) }, &name, ui.st.tray_alert(i));
+    let s = ui.spot(r.inset(0., 3.), &name, 10., left);
+    s.alt = right;
+    s.drag = Some(key);
+    s.tip = Some(format!("{name} · 拖到 ∧ 取消固定"));
+}
+fn entries(st: &State, ctx: Ctx) -> Vec<TrayEntry> {
+    let pins = super::bar::status_pins(st, ctx);
     st.tray_icons()
         .into_iter()
         .filter_map(|index| {
+            if pins.contains(&index) {
+                return None;
+            }
             let app = if smooth_platform::tray::shortcut_path(&st.tray[index]).is_some() { Some(st.tray_app(index).filter(|s| !s.is_empty())?) } else { None };
             Some(TrayEntry { index, app })
         })
@@ -98,14 +121,19 @@ fn tray_height(n: usize, width: f32) -> f32 {
     n.div_ceil(cols_for(n, width)) as f32 * TRAY_PITCH
 }
 
+fn storage_height(st: &State) -> f32 {
+    st.drives.len() as f32 * 44. + if st.tray_notice.is_some() { 32. } else { 0. }
+}
+
 pub fn tray_size(st: &State, ctx: Ctx) -> (f32, f32) {
-    let n = entries(st).len();
-    if n == 0 {
+    let n = entries(st, ctx).len();
+    let storage = storage_height(st);
+    if n == 0 && storage == 0. {
         return TRAY_EMPTY;
     }
-    let width = cols_for(n, ctx.w - 24.0 - 2.0 * TRAY_PAD) as f32 * TRAY_PITCH;
+    let width = cols_for(if storage > 0. { TRAY_COL_LIMIT } else { n }, ctx.w - 24.0 - 2.0 * TRAY_PAD) as f32 * TRAY_PITCH;
     let rows = ((ctx.h - 100.0 - 2.0 * TRAY_PAD) / TRAY_PITCH).floor().clamp(1.0, 4.0);
-    (width + 2.0 * TRAY_PAD, tray_height(n, width).min(rows * TRAY_PITCH) + 2.0 * TRAY_PAD)
+    (width + 2.0 * TRAY_PAD, (tray_height(n, width) + storage).min(rows * TRAY_PITCH) + 2.0 * TRAY_PAD)
 }
 
 pub(super) fn tray_dot(ui: &Ui, x: f32, y: f32) {
@@ -117,11 +145,11 @@ pub(super) fn tray_dot(ui: &Ui, x: f32, y: f32) {
 
 pub fn tray_panel(ui: &mut Ui) {
     let a = ui.p.area().inset(TRAY_PAD, TRAY_PAD);
-    let n = entries(ui.st).len();
-    if n == 0 {
+    let n = entries(ui.st, ui.ctx).len();
+    if n == 0 && storage_height(ui.st) == 0. {
         ui.center("暂无托盘应用", a, 13.0, 400, ui.c.dim);
     } else {
-        ui.out.body = Some((a, tray_height(n, a.w)));
+        ui.out.body = Some((a, tray_height(n, a.w) + storage_height(ui.st)));
     }
 }
 
@@ -138,18 +166,15 @@ fn friendly_name(raw: &str) -> String {
 }
 
 fn tray_actions(entry: &TrayEntry, name: &str, alert: bool) -> (Act, Act, String) {
-    let (left, right, source) = if let Some(id) = &entry.app {
-        (Act::App(id.clone()), Act::Open(What::Menu(Menu::App(id.clone()))), "后台快捷入口")
-    } else {
-        (Act::Tray(entry.index), Act::TrayMenu(entry.index), "系统托盘")
-    };
+    let (left, right, source) =
+        if let Some(id) = &entry.app { (Act::App(id.clone()), Act::TrayMenu(entry.index), "后台快捷入口") } else { (Act::Tray(entry.index), Act::TrayMenu(entry.index), "系统托盘") };
     let suffix = if alert { " · 有提醒" } else { "" };
     (left, right, format!("{name} · {source}{suffix}"))
 }
 
 pub fn tray_body(ui: &mut Ui) {
     let mut a = ui.p.area();
-    let icons = entries(ui.st);
+    let icons = entries(ui.st, ui.ctx);
     let cols = cols_for(icons.len(), a.w);
     for row in icons.chunks(cols) {
         let cells = a.cut_top(TRAY_PITCH);
@@ -188,6 +213,23 @@ pub fn tray_body(ui: &mut Ui) {
             spot.tip = Some(tip);
         }
     }
+    for d in &ui.st.drives {
+        let r = a.cut_top(44.).inset(1., 3.);
+        let mut q = r.inset(7., 0.);
+        ui.p.icon(g::USB, q.cut_left(24.), 16., ui.c.text);
+        let name = d.name();
+        let busy = ui.st.ejecting.contains(&d.number);
+        let chip = q.cut_right(if busy { 56. } else { 42. });
+        ui.text(&name, q, 12.5, 500, ui.c.text);
+        ui.center(if busy { "弹出中" } else { "弹出" }, chip, 12., 600, ui.c.text);
+        if !busy {
+            let label = format!("安全弹出 {name}");
+            ui.spot(r, &label, 10., Act::Open(What::Menu(Menu::RemoveDisk(d.clone())))).tip = Some(label.clone());
+        }
+    }
+    if let Some(msg) = &ui.st.tray_notice {
+        ui.center(msg, a.cut_top(32.), 12., 500, ui.c.text);
+    }
 }
 
 pub(super) const NETWORK_SIZE: (f32, f32) = (304.0, 108.0);
@@ -211,7 +253,7 @@ pub(super) fn dock_network(ui: &mut Ui) {
     ui.button(buttons, Some(g::SETTINGS), "Wi-Fi 设置", Kind::Normal, Act::NetworkSettings);
 }
 
-pub(super) const VOLUME_SIZE: (f32, f32) = (368.0, 236.0);
+pub(super) const VOLUME_SIZE: (f32, f32) = (368.0, 296.0);
 const DETAIL_HEIGHT: f32 = 336.0;
 
 pub(super) fn dock_volume(ui: &mut Ui) {
@@ -234,7 +276,11 @@ pub(super) fn dock_volume(ui: &mut Ui) {
     let bars = wireless.and_then(|link| link.wifi()).unwrap_or(if n.wireless { n.bars } else { 4 });
     let glyph = g::WIFI[if n.wifi == Some(true) { bars.min(4) as usize } else { 0 }];
     dock_radio(ui, wifi, ("Wi-Fi", glyph), n.wifi.map(|on| (on, Act::Wifi(!on))), name, ("可用网络", Act::OpenNetworks));
-    let device = n.devices.iter().find(|d| d.connected && !d.name.is_empty()).map_or("已开启", |d| d.name.as_str());
+    let bt_label = n.devices.iter().filter(|d| d.connected && !d.name.is_empty()).min_by_key(|d| d.battery.unwrap_or(255)).map(|d| match d.battery.filter(|b| *b <= 100) {
+        Some(b) => format!("{b}% · {}", d.name),
+        None => d.name.clone(),
+    });
+    let device = bt_label.as_deref().unwrap_or("已开启");
     dock_radio(ui, tiles, ("蓝牙", g::BLUETOOTH), n.bluetooth.map(|on| (on, Act::Bluetooth(!on))), device, ("蓝牙设备", Act::Open(What::Quick(Quick::Bluetooth))));
 
     panel.cut_top(12.0);
@@ -243,6 +289,32 @@ pub(super) fn dock_volume(ui: &mut Ui) {
     dock_sound(ui, panel.cut_top(40.0));
     panel.cut_top(8.0);
 
+    let mut extra = panel.cut_bottom(52.0);
+    panel.cut_bottom(8.0);
+    let open = |q| Act::Open(What::Quick(q));
+    for (name, icon, action, alt, on) in [
+        ("合成器", g::SLIDERS, open(Quick::Levels), Act::None, None),
+        ("麦克风", g::MIC, open(Quick::Inputs), Act::SoundSettings, None),
+        ("电源", g::LEAF, open(Quick::Power), Act::None, None),
+        ("夜间模式", g::NIGHT, st.night.map_or(Act::NightSettings, |v| Act::Night(!v)), Act::NightSettings, st.night),
+    ] {
+        let card = extra.cut_left(78.0);
+        let mut body = card;
+        extra.cut_left(8.0);
+        if on == Some(true) {
+            ui.chosen(body, 12.0, 0.3);
+        } else {
+            ui.plate(body, 12.0, ui.c.card);
+        }
+        let ink = if on == Some(true) { ui.c.accent } else { ui.c.text };
+        ui.p.icon(icon, body.cut_top(28.0), 16.0, ink);
+        ui.center(name, body.cut_top(18.0), 12.0, 500, ink);
+        let spot = ui.spot(card, name, 12.0, action);
+        spot.alt = alt;
+        if let Some(v) = on {
+            spot.role = Role::Toggle(v);
+        }
+    }
     let device = st.sound.devices.iter().find(|d| d.id == st.sound.device);
     let label = device.map(|d| d.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("未检测到输出设备");
     let glyph = if device.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER };
@@ -345,6 +417,22 @@ mod tray_tests {
     use crate::views;
 
     #[test]
+    fn luma_usb_row_is_conditional_and_never_ejects_without_confirmation() {
+        let mut st = state();
+        let easel = Easel::new();
+        let ctx = screen(800.);
+        let panel = What::Widget(Island::Tray);
+        assert_eq!(tray_size(&st, ctx), TRAY_EMPTY);
+        st.drives.push(Drive { identity: "sample".into(), number: 8, disks: vec![smooth_platform::stats::Disk { letter: 'F', ..Default::default() }] });
+        assert_eq!(tray_size(&st, ctx), (240., 64.));
+        let o = easel.draw(&st, ctx, (220., 44.), |ui| views::body(ui, &panel));
+        assert_eq!(o.spots.len(), 1);
+        assert!(matches!(&o.spots[0].act,Act::Open(What::Menu(Menu::RemoveDisk(d))) if d.identity=="sample"));
+        st.ejecting.push(8);
+        let o = easel.draw(&st, ctx, (220., 44.), |ui| views::body(ui, &panel));
+        assert!(o.spots.is_empty());
+    }
+    #[test]
     fn luma_installing_an_app_does_not_add_tray_actions() {
         let mut st = state();
         let ctx = screen(860.0);
@@ -352,7 +440,7 @@ mod tray_tests {
             st.apps.push(smooth_platform::apps::App { name: name.into(), id: name.into(), target: target.into(), ..Default::default() });
         }
         assert_eq!(tray_size(&st, ctx), TRAY_EMPTY);
-        assert!(entries(&st).is_empty());
+        assert!(entries(&st, ctx).is_empty());
     }
 
     #[test]
@@ -381,11 +469,68 @@ mod tray_tests {
         }
         let (open, menu, tip) = tray_actions(&TrayEntry { index: 2, app: Some("chat".into()) }, "微信", true);
         assert!(matches!(open, Act::App(id) if id == "chat"));
-        assert!(matches!(menu, Act::Open(What::Menu(Menu::App(id))) if id == "chat"));
+        assert!(matches!(menu, Act::TrayMenu(2)));
         assert_eq!(tip, "微信 · 后台快捷入口 · 有提醒");
         assert_eq!(friendly_name("Taskmgr"), "任务管理器");
     }
 
+    #[test]
+    fn luma_local_pins_follow_running_alias_and_let_narrow_displays_overflow() {
+        use smooth_core::config::TrayDrop;
+        let mut st = state();
+        let ctx = screen(1080.);
+        let key = "running:weixin".to_string();
+        let mut icon = smooth_platform::tray::Icon::default();
+        icon.uid = 1;
+        icon.pin_key = "accessible:微信:0".into();
+        icon.tip = "微信".into();
+        icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        st.tray.push(icon);
+        let mut drag = TrayDrag { key, pinned: false, to: TrayDrop::Pin(None) };
+        drag.local_pin(&mut st.cfg.bar);
+        st.cfg.for_preview();
+        assert_eq!(super::super::bar::status_pins(&st, ctx), [0]);
+        assert!(entries(&st, ctx).is_empty());
+        let mut narrow = ctx;
+        narrow.w = 210.;
+        assert_eq!(entries(&st, narrow).len(), 1);
+        drag.to = TrayDrop::Out;
+        drag.local_pin(&mut st.cfg.bar);
+        assert_eq!(entries(&st, ctx).len(), 1);
+    }
+    #[test]
+    fn luma_audio_and_power_pages_use_live_data_and_back_targets() {
+        let mut st = state();
+        crate::app::setup_quick_fixture(&mut st);
+        let ctx = screen(1080.);
+        let easel = Easel::new();
+        let out = easel.draw(&st, ctx, VOLUME_SIZE, |ui| dock_volume(ui));
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Bluetooth(_)) && s.detail.contains("80%")));
+        assert!(out.spots.iter().any(|s| matches!(s.act, Act::Night(true))));
+        for q in [Quick::Levels, Quick::Inputs, Quick::Power] {
+            let frame = easel.draw(&st, ctx, size(&st, ctx, q), |ui| draw(ui, q));
+            assert!(frame.spots.iter().any(|p| matches!(p.act, Act::Open(What::Widget(Island::Status)))));
+            let (area, height) = frame.body.unwrap();
+            let rows = easel.draw(&st, ctx, (area.w, height), |ui| body(ui, q));
+            let main = |f: fn(&Act) -> bool| frame.spots.iter().any(|p| f(&p.act));
+            let row = |f: fn(&Act) -> bool| rows.spots.iter().any(|p| f(&p.act));
+            match q {
+                Quick::Inputs => {
+                    assert!(main(|a| matches!(a, Act::Quiet(true))));
+                    assert!(row(|a| matches!(a,Act::InputDevice(id) if id=="input")));
+                }
+                Quick::Levels => {
+                    assert!(row(|a| matches!(a, Act::Slide(Slide::App(_)))));
+                    assert!(row(|a| matches!(a, Act::MuteApp(_, true))));
+                }
+                Quick::Power => {
+                    assert!(main(|a| matches!(a, Act::Mode(Mode::Performance))));
+                    assert!(row(|a| matches!(a, Act::Plan(1))));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
     #[test]
     fn luma_tray_never_changes_taskbar_visibility() {
         let easel = Easel::new();
@@ -439,7 +584,7 @@ mod tray_tests {
         let panel = What::Widget(Island::Status);
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let size = views::size(&st, &sh, ctx, &panel);
-        assert_eq!(size, (368.0, 236.0));
+        assert_eq!(size, (368.0, 296.0));
         assert_eq!(views::title(&st, &panel), "快捷设置");
         for topic in [views::topic::SOUND, views::topic::NET, views::topic::POWER] {
             assert_ne!(views::topics(&panel) & topic, 0);
@@ -457,11 +602,21 @@ mod tray_tests {
             assert_eq!(slider.detail, format!("{}%", level.min(100)));
             assert!(toggle.r.cy() == slider.r.cy() && toggle.r.right() <= slider.r.x);
             assert!(slider.r.h > 26.0 && slider.r.right() < size.0 && slider.r.bottom() < size.1);
-            assert!(out.spots.iter().all(|s| matches!(s.alt, Act::None)));
+            for spot in &out.spots {
+                match spot.act {
+                    Act::Open(What::Quick(Quick::Inputs)) => assert!(matches!(spot.alt, Act::SoundSettings)),
+                    Act::NightSettings | Act::Night(_) => assert!(matches!(spot.alt, Act::NightSettings)),
+                    _ => assert!(matches!(spot.alt, Act::None)),
+                }
+            }
         }
         st.dock_sound = None;
         let out = easel.draw(&st, ctx, size, |ui| views::draw(ui, &panel));
-        let [wifi, bluetooth, display, sound] = out.spots.as_slice() else { panic!("unavailable controls must not toggle anything") };
+        let [wifi, bluetooth, display, mix, mic, power, night, sound] = out.spots.as_slice() else { panic!("unavailable controls must not toggle anything") };
+        assert!(matches!(mix.act, Act::Open(What::Quick(Quick::Levels))));
+        assert!(matches!(mic.act, Act::Open(What::Quick(Quick::Inputs))));
+        assert!(matches!(power.act, Act::Open(What::Quick(Quick::Power))));
+        assert!(matches!(night.act, Act::NightSettings));
         assert!(matches!(wifi.act, Act::OpenNetworks));
         assert!(matches!(bluetooth.act, Act::Open(What::Quick(Quick::Bluetooth))));
         assert!(matches!(display.act, Act::DisplaySettings));
@@ -484,7 +639,7 @@ mod tray_tests {
         st.screens = vec![Screen { monitor: 2, level: 0.1 }, Screen { monitor: ctx.monitor, level: 0.6 }];
         let render = |st: &State| easel.draw(st, ctx, VOLUME_SIZE, |ui| views::draw(ui, &panel));
         let out = render(&st);
-        let [wifi, networks, bluetooth, devices, brightness, sound] = out.spots.as_slice() else { panic!("unexpected quick settings controls") };
+        let [wifi, networks, bluetooth, devices, brightness, _, _, _, _, sound] = out.spots.as_slice() else { panic!("unexpected quick settings controls") };
         assert!(matches!(wifi.act, Act::Wifi(true)));
         assert_eq!(wifi.role, Role::Toggle(false));
         assert_eq!(wifi.detail, "已关闭");
@@ -712,13 +867,9 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
             PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + drives_height(st) + foot_height(st)
         }
         Quick::Wifi => 440.0,
-        Quick::Bluetooth | Quick::Sound => return (VOLUME_SIZE.0, DETAIL_HEIGHT.min(ctx.h - 24.0)),
+        Quick::Bluetooth | Quick::Sound | Quick::Inputs | Quick::Levels | Quick::Power => return (VOLUME_SIZE.0, DETAIL_HEIGHT.min(ctx.h - 24.0)),
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Power => {
-            let above = if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 };
-            PAD * 2.0 + 48.0 + above + 28.0 + (st.plans.len() as f32 * 42.0).min(260.0) + 44.0
-        }
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -752,6 +903,16 @@ pub fn draw(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Sound => sound_outputs(ui, a),
+        Quick::Inputs => sound_inputs(ui, a),
+        Quick::Levels => {
+            let mut a = a;
+            device_page(ui, &mut a, "音量合成器", "系统音量合成器", Act::MixerSettings);
+            if ui.st.sound.sessions.is_empty() {
+                ui.empty(a, g::SLIDERS, "暂无应用音频", "播放声音后可分别调节音量");
+            } else {
+                ui.out.body = Some((a, session_height(ui.st)));
+            }
+        }
         Quick::Power => power(ui, a),
     }
 }
@@ -1155,31 +1316,37 @@ fn sound_outputs(ui: &mut Ui, mut a: Rect) {
     }
 }
 
+fn sound_inputs(ui: &mut Ui, mut a: Rect) {
+    device_page(ui, &mut a, "麦克风", "声音设置", Act::SoundSettings);
+    let sound = &ui.st.sound;
+    if let Some(quiet) = sound.quiet {
+        let r = a.cut_top(44.0);
+        let label = if quiet { "取消全部静音" } else { "全部麦克风静音" };
+        ui.button(r, Some(if quiet { g::MIC_OFF } else { g::MIC }), label, Kind::Normal, Act::Quiet(!quiet)).role = Role::Toggle(quiet);
+        a.cut_top(8.0);
+    }
+    if sound.inputs.is_empty() {
+        ui.empty(a, g::MIC, "未检测到录音设备", "请连接麦克风或检查声音设置");
+    } else {
+        ui.text("默认输入设备", a.cut_top(26.0), 12.5, 500, ui.c.dim);
+        ui.out.body = Some((a, sound.inputs.len() as f32 * 44.0));
+    }
+}
+
 fn power(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
-    head(ui, &mut a, tr("Power"), None);
-    if let Some(b) = &st.battery {
-        let mut r = a.cut_top(64.0);
-        a.cut_top(12.0);
-        ui.card(r);
-        r = r.inset(16.0, 0.0);
-        let ring = r.cut_left(44.0);
-        let col = battery_color(b, &c, c.good);
-        ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
-        r.cut_left(12.0);
-        ui.text(&smooth_core::i18n::percent(b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);
-        ui.text(&battery(b), rect(r.x, r.cy() + 2.0, r.w, 18.0), 12.5, 400, c.dim);
-    }
+    let st = ui.st;
+    device_page(ui, &mut a, "电源模式", "电源和电池设置", Act::PowerSettings);
     if let Some(m) = st.mode {
-        ui.text(tr("Mode"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-        let items: Vec<_> = [Mode::Efficiency, Mode::Balanced, Mode::Performance].into_iter().map(|x| (mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
-        ui.segments(a.cut_top(40.0), &items);
-        a.cut_top(12.0);
+        let items: Vec<_> = [(Mode::Efficiency, "节能"), (Mode::Balanced, "平衡"), (Mode::Performance, "高性能")].into_iter().map(|(v, s)| (s.to_string(), v == m, Act::Mode(v))).collect();
+        ui.segments(a.cut_top(42.0), &items);
+        a.cut_top(10.0);
+    } else {
+        ui.text("当前方案未提供模式切换", a.cut_top(32.0), 12.5, 400, ui.c.dim);
     }
-    ui.text(tr("Plan"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-    ui.button(a.cut_bottom(36.0), None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
-    a.cut_bottom(8.0);
-    ui.out.body = Some((a, st.plans.len() as f32 * 42.0));
+    if !st.plans.is_empty() {
+        ui.text("电源计划", a.cut_top(28.0), 12.5, 500, ui.c.dim);
+        ui.out.body = Some((a, st.plans.len() as f32 * 42.0));
+    }
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -1315,6 +1482,12 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 choice(ui, a.cut_top(42.0).inset(0.0, 2.0), &p.name, p.active, Act::Plan(p.id));
             }
         }
+        Quick::Inputs => {
+            for d in &st.sound.inputs {
+                choice(ui, a.cut_top(44.0).inset(0.0, 2.0), &d.name, d.id == st.sound.input, Act::InputDevice(d.id.clone()));
+            }
+        }
+        Quick::Levels => sessions(ui, a),
         Quick::Main if st.mixer => sessions(ui, a),
         Quick::Main => small_tiles(ui, a),
     }

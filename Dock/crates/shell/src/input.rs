@@ -34,6 +34,8 @@ pub enum PressTarget {
     Close(isize, Option<u32>),
     CloseGroup(Vec<(isize, u32)>),
     Label(String),
+    Recent(String),
+    RemoveDisk(u32, String),
 }
 
 fn press_target(act: &Act, label: &str, windows: &[wins::Win]) -> PressTarget {
@@ -46,6 +48,8 @@ fn press_target(act: &Act, label: &str, windows: &[wins::Win]) -> PressTarget {
         Act::OpenAi(n) => PressTarget::Ai(*n),
         Act::CloseWindow(hwnd) => PressTarget::Close(*hwnd, pid(*hwnd)),
         Act::CloseGroup(targets) => PressTarget::CloseGroup(targets.clone()),
+        Act::Recent(path) => PressTarget::Recent(path.clone()),
+        Act::Open(What::Menu(Menu::RemoveDisk(d))) => PressTarget::RemoveDisk(d.number, d.identity.clone()),
         _ => PressTarget::Label(label.into()),
     }
 }
@@ -95,13 +99,15 @@ pub enum Grab {
     Island(Island, f32),
     /// Pressed beside the switcher, which is gone. Whoever lies there is not to get the release alone.
     Beside,
+    DesktopCorner(isize),
     /// The settings, taken where there is nothing to click: where the pointer was, and how far from the middle they were.
     Sheet((f32, f32), (f32, f32)),
 }
 
 /// Where something from another program can go when it rests on something of the bar.
-#[derive(Debug, PartialEq)]
-enum Reach {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Reach {
+    Tray(u32),
     Window(isize),
     /// First something has to be chosen there: one of the windows of an app, or an app that had no room on the bar.
     Panel(What),
@@ -110,7 +116,10 @@ enum Reach {
 fn reach(st: &State, monitor: isize, slot: Slot, act: &Act) -> Option<Reach> {
     match (slot, act) {
         (Slot::Bar(_) | Slot::Pop, Act::App(id)) => match st.windows_on(id, monitor)[..] {
-            [] => None,
+            [] => {
+                let client = st.chat_client(id)?;
+                st.tray.iter().find(|i| i.available() && smooth_platform::tray::chat_kind(i) == Some(client)).map(|i| Reach::Tray(i.uid))
+            }
             [w] => Some(Reach::Window(w.hwnd)),
             _ => Some(Reach::Panel(What::Windows(id.clone()))),
         },
@@ -241,13 +250,19 @@ impl App {
                     self.drag_pin(n, x, y);
                 }
             }
-            Grab::Press { win, slot: Slot::Pop, place: place @ Place::Body(_), x: px, y: py, drag: Some(key), button: Button::Left, .. } if self.panel() == Some(&What::Widget(Island::Tray)) => {
-                if *win == h && (x - px).hypot(y - py) > APP_DRAG {
-                    let (place, key) = (*place, key.clone());
+            Grab::Press { win, slot, place, x: px, y: py, drag: Some(key), button: Button::Left, .. }
+                if *slot == Slot::Bar(Island::Status) || (*slot == Slot::Pop && matches!(place, Place::Body(_)) && self.panel() == Some(&What::Widget(Island::Tray))) =>
+            {
+                if *win == h && (x - px).hypot(y - py) > APP_DRAG && !key.is_empty() {
+                    let (slot, place, key) = (*slot, *place, key.clone());
+                    let pinned = slot == Slot::Bar(Island::Status);
                     self.hide_tip();
-                    self.feel(n, Slot::Pop, place, None);
+                    if pinned {
+                        self.squeeze(n, slot, false);
+                    }
+                    self.feel(n, slot, place, None);
                     self.point(n, None);
-                    self.st.tray_drag = Some(TrayDrag { key, pinned: false, to: TrayDrop::Keep });
+                    self.st.tray_drag = Some(TrayDrag { key, pinned, to: TrayDrop::Keep });
                     self.grab = Grab::Tray(h);
                     self.dirty |= topic::TRAY;
                     self.drag_tray(n, x, y);
@@ -316,7 +331,7 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
-            Grab::Beside => {}
+            Grab::Beside | Grab::DesktopCorner(_) => {}
             Grab::Sheet(from, was) => {
                 let by = (was.0 + x - from.0, was.1 + y - from.1);
                 self.st.settings_at = self.screens[n].move_settings(&self.st, self.motion, by);
@@ -325,7 +340,8 @@ impl App {
     }
 
     pub fn holding_tray(&self) -> bool {
-        matches!(self.grab, Grab::Tray(_)) || matches!(self.grab, Grab::Press { slot: Slot::Pop, place: Place::Body(_), drag: Some(_), .. }) && self.panel() == Some(&What::Widget(Island::Tray))
+        matches!(self.grab, Grab::Tray(_) | Grab::Press { slot: Slot::Bar(Island::Status), drag: Some(_), .. })
+            || matches!(self.grab, Grab::Press { slot: Slot::Pop, place: Place::Body(_), drag: Some(_), .. }) && self.panel() == Some(&What::Widget(Island::Tray))
     }
 
     // Hit test the current body, including clipping and the scroll offset.
@@ -333,12 +349,27 @@ impl App {
     // overwrite the intended target on the next move or button release.
     fn drag_tray(&mut self, n: usize, x: f32, y: f32) {
         let screen = &self.screens[n];
-        let target = match screen.hit(&self.st, x, y) {
-            Some((Slot::Pop, Some(place @ Place::Body(_)))) if self.panel() == Some(&What::Widget(Island::Tray)) => screen.spot(Slot::Pop, place).and_then(|(s, _)| s.drag.clone()),
-            _ => None,
-        };
+        let hit = screen.hit(&self.st, x, y);
+        let popup = self.panel() == Some(&What::Widget(Island::Tray));
         if let Some(d) = self.st.tray_drag.as_mut() {
-            let to = target.filter(|k| !k.is_empty() && k != &d.key).map_or(TrayDrop::Keep, TrayDrop::Among);
+            let to = match hit {
+                Some((Slot::Pop, _)) if popup && d.pinned => TrayDrop::Out,
+                Some((Slot::Pop, Some(place @ Place::Body(_)))) if popup => {
+                    screen.spot(Slot::Pop, place).and_then(|(s, _)| s.drag.clone()).filter(|k| !k.is_empty() && k != &d.key).map_or(TrayDrop::Keep, TrayDrop::Among)
+                }
+                Some((slot @ Slot::Bar(Island::Status), p)) => {
+                    let spot = p.and_then(|p| screen.spot(slot, p)).map(|s| s.0);
+                    let before = spot.and_then(|s| s.drag.clone());
+                    if before.as_ref() == Some(&d.key) {
+                        TrayDrop::Keep
+                    } else if d.pinned && spot.is_some_and(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Tray)))) {
+                        TrayDrop::Out
+                    } else {
+                        TrayDrop::Pin(before)
+                    }
+                }
+                _ => TrayDrop::Keep,
+            };
             if d.to != to {
                 d.to = to;
                 self.dirty |= topic::TRAY;
@@ -348,14 +379,56 @@ impl App {
 
     pub fn check_tray(&mut self) {
         if let Some(d) = &self.st.tray_drag {
-            if self.panel() != Some(&What::Widget(Island::Tray)) || !self.st.tray.iter().any(|i| i.available() && i.pin_key == d.key) {
+            if (!d.pinned && self.panel() != Some(&What::Widget(Island::Tray))) || !self.st.tray.iter().any(|i| i.available() && i.pin_key == d.key) {
                 win::capture(None);
                 self.let_go();
             }
         }
     }
     pub fn haul(&mut self) {
-        self.shown.cargo = None;
+        let Some((h, expected, pid)) = self.file_hover.clone() else {
+            return;
+        };
+        let Some((target, owner, r, monitor)) = self.file_target(h, self.pointer()) else {
+            return;
+        };
+        if target != expected || pid != owner {
+            return;
+        }
+        match target {
+            Reach::Window(window) if wins::pid(util::hwnd(window)) == pid && wins::foreground() != window => {
+                if self.soft {
+                    self.close(false);
+                }
+                wins::activate(window);
+            }
+            Reach::Panel(what) if self.panel().is_none() || self.soft => {
+                self.cancel(Tick::Unhover);
+                self.open_soft(what, monitor, r);
+            }
+            Reach::Tray(uid) if !self.quick_fixture() => {
+                if let Some(client) = self.st.tray.iter().find(|i| i.uid == uid && i.available()).and_then(smooth_platform::tray::chat_kind) {
+                    self.open_tray_chat(client);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn file_target(&self, h: isize, at: (i32, i32)) -> Option<(Reach, u32, Rect, isize)> {
+        let screen = &self.screens[self.index(h)?];
+        if screen.edge_blocked() || self.shown.menu.is_some() || self.game {
+            return None;
+        }
+        let (x, y) = screen.desktop_point(at.0, at.1);
+        let (slot, p) = screen.hit(&self.st, x, y)?;
+        if !(slot == Slot::Bar(Island::Apps) || slot == Slot::Pop && matches!(self.panel(), Some(What::Windows(_) | What::Widget(Island::Apps)))) {
+            return None;
+        }
+        let (s, r) = screen.spot(slot, p?)?;
+        let target = reach(&self.st, screen.m.id, slot, &s.act)?;
+        let pid = if let Reach::Window(h) = target { self.st.wins.iter().find(|w| w.hwnd == h && w.pid != 0)?.pid } else { 0 };
+        Some((target, pid, r, screen.m.id))
     }
 
     fn modal_allows(&self, slot: Slot) -> bool {
@@ -549,6 +622,11 @@ impl App {
         self.end_peek();
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
+        if button == Button::Left && self.shown.menu.is_none() && self.panel().is_none() && self.screens[n].at_desktop_corner(&self.st, sx, sy) {
+            win::capture(Some(h));
+            self.grab = Grab::DesktopCorner(h);
+            return;
+        }
         if let Some(menu) = self.shown.menu.as_ref().filter(|_| !matches!(hit, Some((Slot::Menu, _)))) {
             let open = match &menu.what {
                 What::Menu(Menu::App(id)) => Some(id.as_str()),
@@ -696,6 +774,11 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
+            Grab::DesktopCorner(win) => {
+                if win == h && button == Button::Left && self.screens[n].at_desktop_corner(&self.st, sx, sy) {
+                    self.show_desktop();
+                }
+            }
             Grab::Press { win, slot, place, target, button: b, shift, pin, drag, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
@@ -722,6 +805,7 @@ impl App {
                             self.dirty |= topic::SEARCH;
                         }
                         let act = match (&spot.alt, slot) {
+                            (Act::TrayMenu(index), Slot::Pop | Slot::Bar(Island::Status)) if shift => Act::TrayBackup(*index),
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
                             _ => spot.alt,
                         };
@@ -754,8 +838,14 @@ impl App {
             }
             Grab::Tray(win) => {
                 self.dirty |= topic::TRAY;
-                if let Some(d) = self.st.tray_drag.take().filter(|_| win == h && button == Button::Left && self.panel() == Some(&What::Widget(Island::Tray))) {
-                    if let TrayDrop::Among(target) = d.to {
+                if let Some(d) = self.st.tray_drag.take().filter(|d| win == h && button == Button::Left && (d.pinned || self.panel() == Some(&What::Widget(Island::Tray)))) {
+                    if !self.st.tray.iter().any(|i| i.available() && i.pin_key == d.key) {
+                        return;
+                    }
+                    if matches!(d.to, TrayDrop::Pin(_) | TrayDrop::Out) {
+                        self.set(|cfg| d.local_pin(&mut cfg.bar));
+                        self.dirty |= topic::VIEW;
+                    } else if let TrayDrop::Among(target) = d.to {
                         if let Some(order) = self.st.swapped_tray_order(&d.key, &target) {
                             self.set(|cfg| cfg.bar.tray_order = order);
                         }
@@ -815,7 +905,7 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
+            Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside | Grab::DesktopCorner(_) => {}
         }
     }
 
@@ -855,6 +945,17 @@ impl App {
                 if fixture || self.to.light.send(power::Cmd::Set(*monitor, level)).is_ok() {
                     screen.level = level;
                     self.dirty |= topic::SOUND;
+                }
+            }
+            Slide::App(exe) if v.is_finite() && self.panel() == Some(&What::Quick(Quick::Levels)) => {
+                let fixture = self.quick_fixture();
+                if let Some(s) = self.st.sound.sessions.iter_mut().find(|s| &s.exe == exe) {
+                    let x = v.clamp(0., 1.);
+                    if fixture || self.to.audio.send(smooth_platform::audio::Cmd::Session(exe.clone(), x)).is_ok() {
+                        s.volume = x;
+                        s.muted = false;
+                        self.dirty |= topic::SOUND;
+                    }
                 }
             }
             Slide::App(_) | Slide::Seek => {}
@@ -1793,8 +1894,27 @@ impl App {
         }
     }
 
-    // External drops are rejected. Internal reordering of tiles and islands uses Grab.
-    pub fn dragged(&mut self, _h: isize, _load: Load, _at: Option<(i32, i32)>) {}
+    // OLE drags do not deliver ordinary pointer moves to the window under
+    // them. Reuse the existing edge dwell and one cancellable hover deadline.
+    pub fn dragged(&mut self, h: isize, load: Load, at: Option<(i32, i32)>) {
+        let target = at.filter(|_| load == Load::Files).and_then(|p| {
+            let n = self.index(h)?;
+            self.last = p;
+            self.at_the_edge(n);
+            let (w, pid, _, _) = self.file_target(h, p)?;
+            Some((h, w, pid))
+        });
+        if target != self.file_hover {
+            self.cancel(Tick::Haul);
+            if target.is_some() {
+                self.cancel(Tick::Unhover);
+                self.after(Tick::Haul, 450);
+            } else if self.soft {
+                self.later(Tick::Unhover, 500);
+            }
+            self.file_hover = target;
+        }
+    }
     pub fn dropped(&mut self, _h: isize, _load: Load, _at: (i32, i32), _files: Vec<String>, _pictures: Vec<Vec<u8>>, _text: Option<String>) {}
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {

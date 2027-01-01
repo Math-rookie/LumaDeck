@@ -428,6 +428,13 @@ pub struct General {
     pub show_quota: bool,
     /// Anchor the launcher at the left edge instead of following the application row.
     pub launcher_at_edge: bool,
+    // Older LumaDeck releases always saved keyboard=never and jumps=false.
+    // Keep the user-facing choices independent of those compatibility fields.
+    pub input_status: bool,
+    pub recent_items: bool,
+    pub desktop_corner: bool,
+    /// Lower-case image name only. 1 keeps the Dock visible, 2 requests edge recall.
+    pub dock_rules: BTreeMap<String, u8>,
     /// Persist the user's choice, never the live state of the Windows taskbar.
     pub smart_immersion: bool,
     pub replace_taskbar: bool,
@@ -1140,6 +1147,10 @@ impl Default for General {
             show_load: true,
             show_quota: false,
             launcher_at_edge: false,
+            input_status: true,
+            recent_items: true,
+            desktop_corner: true,
+            dock_rules: BTreeMap::new(),
             smart_immersion: true,
             replace_taskbar: true,
             win_key: true,
@@ -1986,9 +1997,13 @@ impl Config {
         b.peek = false;
         b.wheel = Wheel::Nothing;
         b.middle_click_closes = false;
-        b.jumps = false;
+        b.jumps = g.recent_items;
+        // Closed apps must leave the Dock. "recent" is the count of
+        // unpinned app icons, unrelated to the document menu.
         b.recent = 0;
-        b.tray_pins.clear();
+        g.dock_rules.retain(|exe, rule| matches!(*rule, 1 | 2) && exe.ends_with(".exe") && exe.len() <= 255 && !exe.contains(['/', '\\', ':']) && !exe.contains(char::is_control));
+        // These are LumaDeck status icons. Never create a separate native tray island.
+        b.tray_pins.retain(|k| !k.is_empty() && k.len() <= 512 && !k.contains(char::is_control));
         b.by_tray.clear();
         // The local popup can be sorted independently of the Windows taskbar.
         b.tray_hidden.clear();
@@ -2002,7 +2017,7 @@ impl Config {
             self.status.show(icon, false);
         }
         self.status.devices = false;
-        self.status.keyboard = Shows::Never;
+        self.status.keyboard = if g.input_status { Shows::Always } else { Shows::Never };
         self.status.keyboard_pill = false;
         self.pill.at_rest = AtRest::Greeting;
         self.pill.words.clear();
@@ -2033,7 +2048,7 @@ impl Config {
         self.weather = WeatherCfg::default();
         self.tools = Tools::default();
         self.quick.tiles.clear();
-        self.quick.drives = false;
+        self.quick.drives = true;
     }
 }
 
@@ -2068,7 +2083,22 @@ mod preview_tests {
     }
 
     #[test]
-    fn luma_tray_order_survives_reload_without_native_pins() {
+    fn luma_upgrade_215_preserves_old_choices_and_new_opt_out() {
+        let mut c = Config::parse("[general]\nlauncher_at_edge=true\n[status]\nkeyboard='never'\n[bar]\njumps=false\ndistance=13.0\n[quick]\ndrives=false");
+        c.for_preview();
+        assert!(c.general.launcher_at_edge && c.quick.drives && c.bar.jumps && c.status.names_keyboard(&[0x804]));
+        assert_eq!(c.bar.distance, 13.);
+        assert_eq!(c.bar.recent, 0);
+        c.general.input_status = false;
+        c.general.recent_items = false;
+        c.general.desktop_corner = false;
+        let mut saved = Config::parse(&c.text().unwrap());
+        saved.for_preview();
+        assert!(!saved.bar.jumps && !saved.status.names_keyboard(&[0x804]) && !saved.general.desktop_corner);
+    }
+
+    #[test]
+    fn luma_tray_order_and_local_pins_survive_without_native_island() {
         let mut c = Config::default();
         c.bar.tray_order = vec!["accessible:微信:0".into(), "accessible:qq:0".into(), "accessible:微信:0".into()];
         c.bar.tray_pins.push("accessible:qq:0".into());
@@ -2076,7 +2106,9 @@ mod preview_tests {
         let mut again = Config::parse(&c.text().unwrap());
         again.for_preview();
         assert_eq!(again.bar.tray_order, ["accessible:微信:0", "accessible:qq:0"]);
-        assert!(again.bar.tray_pins.is_empty() && !again.general.replace_taskbar);
+        assert_eq!(again.bar.tray_pins, ["accessible:qq:0"]);
+        assert_eq!(again.bar.right, [Island::Status]);
+        assert!(!again.general.replace_taskbar);
     }
 
     #[test]

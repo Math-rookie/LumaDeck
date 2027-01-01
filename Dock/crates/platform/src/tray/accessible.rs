@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 enum Command {
     Refresh,
     Action(u32, Click),
+    Menu(u32, Instant),
+    Overflow(Instant),
 }
 
 struct Worker {
@@ -29,6 +31,20 @@ struct Worker {
 
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 static SERIAL: AtomicU32 = AtomicU32::new(1);
+static HAS_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+pub fn has_overflow() -> bool {
+    HAS_OVERFLOW.load(Ordering::Relaxed)
+}
+pub fn open_overflow() {
+    send(Command::Overflow(Instant::now()));
+}
+
+fn overflow_button(class: &str, id: &str, name: &str) -> bool {
+    class == "systemtray.normalbutton"
+        && matches!(id, "systemtrayicon" | "systemtray.chevronicon" | "chevron")
+        && matches!(name, "隐藏的图标菜单" | "显示隐藏的图标" | "显示隐藏图标" | "hidden icon menu" | "show hidden icons")
+}
 
 // Only a complete process enumeration is evidence that a chat client has
 // exited. A missing UIA button (e.g. when Explorer is rebuilding) is not.
@@ -92,6 +108,10 @@ fn send(command: Command) {
     }
 }
 
+pub fn request_menu(uid: u32) -> bool {
+    WORKER.lock().ok().and_then(|s| s.as_ref().map(|w| w.tx.try_send(Command::Menu(uid, Instant::now())).is_ok())).unwrap_or(false)
+}
+
 pub fn refresh_accessible() {
     send(Command::Refresh);
 }
@@ -118,6 +138,13 @@ struct Button {
 }
 
 impl Button {
+    fn show_menu(&self) -> bool {
+        unsafe {
+            self.element.CurrentProcessId().ok() == Some(self.explorer as i32)
+                && self.element.CurrentIsEnabled().is_ok_and(|x| x.as_bool())
+                && self.element.cast::<IUIAutomationElement3>().and_then(|el| el.ShowContextMenu()).is_ok()
+        }
+    }
     fn invoke(&self, click: Click) {
         unsafe {
             let el = &self.element;
@@ -148,6 +175,7 @@ struct Reader {
     cache: IUIAutomationCacheRequest,
     modern: IUIAutomationCondition,
     classic: IUIAutomationCondition,
+    overflow: std::cell::RefCell<Option<(u32, IUIAutomationElement)>>,
 }
 
 impl Reader {
@@ -176,7 +204,7 @@ impl Reader {
             let normal = ui.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from("SystemTray.NormalButton"))?;
             let modern = ui.CreateOrCondition(&notify, &normal)?;
             let classic = ui.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))?;
-            Ok(Self { ui, cache, modern, classic })
+            Ok(Self { ui, cache, modern, classic, overflow: Default::default() })
         }
     }
 
@@ -198,7 +226,9 @@ impl Reader {
             // less frequent registry pass. Retry a failed sample in 2 s.
             let ready = apps.is_some();
             if let Some(apps) = apps {
+                self.overflow.borrow_mut().take();
                 let next = self.scan(&buttons, &apps);
+                HAS_OVERFLOW.store(self.overflow.borrow().is_some(), Ordering::Relaxed);
                 if stopped.load(Ordering::Acquire) {
                     return;
                 }
@@ -225,6 +255,31 @@ impl Reader {
             match rx.recv_timeout(Duration::from_secs(wait)) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Command::Refresh) => checked = None,
+                Ok(Command::Overflow(started)) if !stopped.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(1) => {
+                    if let Some((explorer, el)) = self.overflow.borrow().as_ref() {
+                        unsafe {
+                            if el.CurrentProcessId().ok() == Some(*explorer as i32)
+                                && el.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                                && el.CurrentName().is_ok_and(|name| {
+                                    overflow_button(
+                                        &el.CurrentClassName().map(|x| first_line(&x)).unwrap_or_default(),
+                                        &el.CurrentAutomationId().map(|x| first_line(&x)).unwrap_or_default(),
+                                        &first_line(&name),
+                                    )
+                                })
+                            {
+                                if let Ok(invoke) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                                    let _ = invoke.Invoke();
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Command::Menu(uid, started)) => {
+                    let target = buttons.iter().find(|b| b.icon.uid == uid);
+                    let opened = ready && !stopped.load(Ordering::Acquire) && started.elapsed() < Duration::from_millis(1000) && target.is_some_and(Button::show_menu);
+                    post(Event::MenuResult(uid, opened));
+                }
                 Ok(Command::Action(uid, click)) if ready && !stopped.load(Ordering::Acquire) => {
                     if let Some(button) = buttons.iter().find(|b| b.icon.uid == uid) {
                         button.invoke(click);
@@ -369,6 +424,10 @@ impl Reader {
                 let Ok(name) = el.CachedName() else { continue };
                 let name = first_line(&name);
                 if name.is_empty() {
+                    continue;
+                }
+                if overflow_button(&el.CachedClassName().map(|x| first_line(&x)).unwrap_or_default(), &el.CachedAutomationId().map(|x| first_line(&x)).unwrap_or_default(), &name) {
+                    self.overflow.replace(Some((scan.explorer, el)));
                     continue;
                 }
                 let kind = chat(&name);
@@ -603,7 +662,7 @@ impl Scan<'_> {
         let n = self.buttons.iter().filter(|b| b.icon.tip == tip).count() as u32;
         let pin_key = smooth_core::config::tray_key(&format!("accessible:{}", normalized(&tip)), n);
         let image = path.as_deref().and_then(|p| display_icon(p, kind.is_some()));
-        Icon { uid: SERIAL.fetch_add(1, Ordering::Relaxed), tip, pin_key, image, ..Default::default() }
+        Icon { uid: SERIAL.fetch_add(1, Ordering::Relaxed), tip, pin_key, image, matched_path: path, ..Default::default() }
     }
 }
 
@@ -611,6 +670,13 @@ impl Scan<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn luma_native_overflow_needs_system_class_id_and_exact_label() {
+        assert!(overflow_button("systemtray.normalbutton", "systemtrayicon", "隐藏的图标菜单"));
+        assert!(overflow_button("systemtray.normalbutton", "systemtrayicon", "show hidden icons"));
+        assert!(!overflow_button("systemtray.notifyiconview", "systemtrayicon", "隐藏的图标菜单"));
+        assert!(!overflow_button("systemtray.normalbutton", "systemtrayicon", "微信"));
+    }
     #[test]
     fn luma_tray_only_recognizes_chat_product_names() {
         assert_eq!(chat("qq音乐"), None);
@@ -687,6 +753,9 @@ fn same_app(a: &Icon, b: &Icon) -> bool {
 fn merge_shortcuts(model: &mut Vec<Icon>, shortcuts: &[Icon]) {
     for extra in shortcuts {
         if let Some(native) = model.iter_mut().find(|icon| same_app(icon, extra)) {
+            if native.matched_path.is_none() {
+                native.matched_path.clone_from(&extra.shortcut);
+            }
             // Keep the native UID, attention state and click target. A shortcut
             // can contribute artwork but must never replace a live UIA button.
             if let Some(candidate) = extra.image.as_deref() {

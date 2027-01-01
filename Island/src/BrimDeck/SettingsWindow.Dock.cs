@@ -16,7 +16,10 @@ public sealed partial class SettingsWindow
     private sealed record DockRow(string Kind, string Key, string Label, string Hint = "",
         int Value = 0, string[]? Options = null, int Min = 0, int Max = 0, string Unit = "");
     private sealed record DockGroup(string Title, DockRow[] Rows);
-    private sealed record Snapshot(DockGroup[] Pages, DockLook Look);
+    private sealed record Snapshot(DockGroup[] Pages, DockLook Look, JsonElement Portable);
+    private JsonElement _portable;
+    private string _transferStatus = "";
+    private TextBlock? _transferLine;
     private static readonly JsonSerializerOptions WireFormat = new(JsonSerializerDefaults.Web);
     private DockGroup[] _dock = [];
     private string? _lastSnapshot;
@@ -59,6 +62,7 @@ public sealed partial class SettingsWindow
             _palettePending |= next.Look != _look;
             _look = next.Look;
             _dock = next.Pages;
+        _portable = next.Portable;
             if (first)
             {
                 _palettePending = false;
@@ -135,6 +139,7 @@ public sealed partial class SettingsWindow
         footer.Children.Add(quit);
         footer.Children.Add(startup is not null && BuildRow(startup) is { } a ? a : TextLine("LumaDeck", 13, TextPrimary));
         Group(footer);
+        ProfileButtons();
         VersionSettings();
     }
 
@@ -145,6 +150,89 @@ public sealed partial class SettingsWindow
     {
         if (Dispatcher.CheckAccess()) _refreshUpdates?.Invoke();
         else if (!Dispatcher.HasShutdownStarted) Dispatcher.InvokeAsync(RefreshUpdates);
+    }
+
+    private void ProfileButtons()
+    {
+        SectionTitle("设置迁移");
+        var actions = new StackPanel { Orientation = Orientation.Horizontal };
+        var export = ActionButton("导出设置", () => PickProfile(false));
+        var import = ActionButton("导入设置", () => PickProfile(true));
+        AutomationProperties.SetAutomationId(export, "deck_profile_export");
+        AutomationProperties.SetAutomationId(import, "deck_profile_import");
+        import.Margin = new Thickness(8, 0, 0, 0);
+        actions.Children.Add(export);
+        actions.Children.Add(import);
+        Group(Row("布局、外观与应用偏好", actions));
+        _transferLine = TextLine("", 12, TextSecondary);
+        _transferLine.TextWrapping = TextWrapping.Wrap;
+        _transferLine.Margin = new Thickness(4, 2, 4, 5);
+        ProfileStatus(_transferStatus);
+        _content.Children.Add(_transferLine);
+    }
+
+    internal void ProfileStatus(string message)
+    {
+        _transferStatus = message;
+        if (_transferLine is not null)
+            _transferLine.Text = message.Length != 0 ? message : "不包含账号、路径、用量记录和 AI 授权。仅合并本机能匹配的应用。";
+    }
+
+    private void PickProfile(bool importing)
+    {
+        const string ext = ".lumadeck.json";
+        const int limit = 49152;
+        const string filter = "LumaDeck 设置 (*.lumadeck.json)|*.lumadeck.json";
+        try
+        {
+            if (!importing)
+            {
+                if (_portable.ValueKind != JsonValueKind.Object) { ProfileStatus("请重新打开设置后重试。"); return; }
+                var file = new Microsoft.Win32.SaveFileDialog
+                {
+                    FileName = $"LumaDeck-{DateTime.Now:yyyyMMdd-HHmmss}{ext}", DefaultExt = ext,
+                    Filter = filter, AddExtension = true, OverwritePrompt = true, Title = "导出 LumaDeck 设置"
+                };
+                if (file.ShowDialog(this) != true) return;
+                if (!file.FileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                { ProfileStatus("请使用 .lumadeck.json 扩展名。"); return; }
+                byte[] data = JsonSerializer.SerializeToUtf8Bytes(_portable);
+                if (data.Length > limit) { ProfileStatus("设置过大，未导出文件。"); return; }
+                // Write a sibling file completely before replacing a confirmed destination.
+                string temp = file.FileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                using (var output = new System.IO.FileStream(temp, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write))
+                { output.Write(data); output.Flush(true); }
+                try { System.IO.File.Move(temp, file.FileName, true); }
+                finally { System.IO.File.Delete(temp); }
+                ProfileStatus("设置已导出。可将文件复制到另一台电脑。");
+                return;
+            }
+            var source = new Microsoft.Win32.OpenFileDialog
+            {
+                Filter = filter, CheckFileExists = true, Multiselect = false, Title = "导入 LumaDeck 设置"
+            };
+            if (source.ShowDialog(this) != true) return;
+            byte[] bytes;
+            using (var input = new System.IO.FileStream(source.FileName, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
+            {
+                if (input.Length is < 2 or > limit) throw new JsonException();
+                bytes = new byte[(int)input.Length];
+                input.ReadExactly(bytes);
+            }
+            using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
+            if (json.RootElement.ValueKind != JsonValueKind.Object ||
+                !json.RootElement.TryGetProperty("format", out var format) || format.ValueKind != JsonValueKind.String ||
+                format.GetString() != "LumaDeck.preferences/1") throw new JsonException();
+            string line = JsonSerializer.Serialize(json.RootElement);
+            if (line.Length > limit) throw new JsonException();
+            if (MessageBox.Show(this, "将先备份当前设置，再应用文件中的布局和外观，合并本机能匹配的应用偏好。账号、AI 授权和开机启动项保持不变。继续导入吗？",
+                "导入设置", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            ProfileStatus("正在检查并备份设置…");
+            _app.SendSetting("import-profile " + line);
+        }
+        catch (JsonException) { ProfileStatus("文件无效或版本不兼容，原设置已保留。"); }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { ProfileStatus("无法读写所选文件，请检查位置和访问权限。"); }
     }
 
     private void VersionSettings()

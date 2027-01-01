@@ -189,6 +189,32 @@ impl Control {
     }
 }
 
+pub(crate) fn program(path: &str) -> Option<String> {
+    let exe = path.rsplit(['/', '\\']).next()?.trim().to_lowercase();
+    (exe.len() > 4 && exe.len() <= 255 && exe.ends_with(".exe") && !exe.contains(':') && !exe.contains(char::is_control) && !crate::acts::desktop_companion(&exe)).then_some(exe)
+}
+
+pub(crate) fn hide_for(kind: ImmersionWindow, rule: u8) -> bool {
+    use ImmersionWindow::*;
+    match kind {
+        Fullscreen => true,
+        Desktop => false,
+        Normal => rule == 2,
+        Maximized => rule != 1,
+    }
+}
+
+#[test]
+fn luma_app_rules_never_override_fullscreen_or_the_desktop() {
+    use ImmersionWindow::*;
+    assert_eq!(program(r"C:\Users\Fixture\Example.EXE").as_deref(), Some("example.exe"));
+    assert!(program("LumaDeck.exe").is_none());
+    assert!(hide_for(Maximized, 0) && !hide_for(Normal, 0));
+    assert!(!hide_for(Maximized, 1) && hide_for(Normal, 2));
+    for r in 0..3 {
+        assert!(hide_for(Fullscreen, r) && !hide_for(Desktop, r));
+    }
+}
 pub fn classify(front: Option<ImmersionWindow>, behind: impl FnOnce() -> Option<ImmersionWindow>) -> ImmersionWindow {
     front.or_else(behind).unwrap_or(ImmersionWindow::Normal)
 }

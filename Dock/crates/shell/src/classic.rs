@@ -57,6 +57,9 @@ impl Classic {
     pub fn owns(&self, pid: u32) -> bool {
         self.child.as_ref().is_some_and(|p| p.id() == pid)
     }
+    pub fn import_result(&self, ok: bool) {
+        self.send(if ok { "profile-ok" } else { "profile-invalid" });
+    }
     pub fn update_settings(&mut self, st: &crate::state::State) {
         if self.settings_hwnd.is_some() {
             self.send(&format!("snapshot {}", crate::deck_settings::snapshot(st)));
@@ -139,7 +142,7 @@ impl Classic {
                 let mut source = BufReader::new(output);
                 loop {
                     let mut line = String::new();
-                    if !matches!(source.by_ref().take(128).read_line(&mut line), Ok(1..=127)) || !line.ends_with('\n') {
+                    if !matches!(source.by_ref().take(65536).read_line(&mut line), Ok(1..=65535)) || !line.ends_with('\n') {
                         break;
                     }
                     link.send(crate::jobs::Msg::DeckSetting(pid, line.trim_end().to_owned()));
