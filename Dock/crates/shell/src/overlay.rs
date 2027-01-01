@@ -191,6 +191,7 @@ pub struct Shown {
     pub panel: Option<Panel>,
     pub menu: Option<Panel>,
     pub tip: Option<Panel>,
+    pub window_tip: Option<Panel>,
     /// The colour preview outlives hover and the bar itself.
     pub picker: Option<Panel>,
     /// An island that is being dragged: on which screen, and where its middle is. On the others it only changes places.
@@ -620,7 +621,8 @@ impl Overlay {
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
-        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+        let (panel, menu) = (mine(&shown.panel), mine(&shown.menu));
+        let tip = mine(&shown.picker).or_else(|| mine(&shown.window_tip).filter(|_| !self.kept_off && menu.is_none())).or_else(|| mine(&shown.tip));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
         let chat = shown.chat_hint.filter(|hint| card.is_none() && self.m.primary && !self.kept_off && (hint.has_ai() || matches!(self.side, Side::Panel | Side::Pill)));
         // On a screen where its island is left out, a panel floats.

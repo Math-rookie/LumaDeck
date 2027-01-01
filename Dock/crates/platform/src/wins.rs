@@ -551,27 +551,9 @@ fn beside(all: &[crate::util::Monitor], from: isize, right: bool) -> Option<&cra
     let at = all.iter().position(|m| m.id == from)?;
     (all.len() > 1).then(|| all[(at + if right { 1 } else { all.len() - 1 }) % all.len()])
 }
-/// Ask the window to close just as its system menu does. Never restore it,
-/// bypass a disabled close command, or terminate an unresponsive process.
-pub fn close(h: isize, expected_pid: u32) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-    let target = hwnd(h);
-    if expected_pid == 0 || expected_pid == std::process::id() || !stays(h) || shell_overlay(h) || class(target) == "Credential Dialog Xaml Host" {
-        return;
-    }
-    unsafe {
-        if !IsWindowEnabled(target).as_bool() {
-            return;
-        }
-        let menu = GetSystemMenu(target, false);
-        if !menu.is_invalid() && GetMenuState(menu, SC_CLOSE, MF_BYCOMMAND) & (MF_DISABLED | MF_GRAYED).0 != 0 {
-            return;
-        }
-        if window_app_pid(target) == expected_pid {
-            let _ = PostMessageW(Some(target), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
-        }
-    }
-}
+mod interaction;
+pub use interaction::{close, dock_foreground, dock_minimizable, switch_from_dock, WindowIssue};
+
 pub fn hung(h: isize) -> bool {
     unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
 }

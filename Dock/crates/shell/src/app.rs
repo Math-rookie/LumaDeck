@@ -63,6 +63,8 @@ pub enum Tick {
     DockStatus,
     ChatSignals,
     ChatHint,
+    WindowCheck,
+    WindowTip,
     Immersion,
     TrayPulse,
     /// Something the pill shows has run out.
@@ -345,6 +347,7 @@ pub struct App {
     active: bool,
     tray_menu: Option<TrayMenu>,
     passing: Option<Passing>,
+    pub(crate) window_check: Option<crate::acts::WindowCheck>,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
@@ -596,6 +599,7 @@ impl App {
             soft: false,
             before: 0,
             passing: None,
+            window_check: None,
             active: false,
             tray_menu: None,
             covered: vec![],
@@ -1149,6 +1153,14 @@ impl App {
             }
             Tick::Cover => {}
             Tick::Tip => self.show_tip(),
+            Tick::WindowCheck => self.check_window_action(),
+            Tick::WindowTip => {
+                self.shown.window_tip = None;
+                self.dirty |= topic::VIEW;
+                // A wizard may finish independently after refusing close.
+                // Some desktops have no shell hook to announce its removal.
+                self.after(Tick::Windows, 40);
+            }
             Tick::Peek => self.peek_now(),
             Tick::Line => self.dirty |= topic::MEDIA,
             Tick::Lyrics => self.ask_lyrics(),

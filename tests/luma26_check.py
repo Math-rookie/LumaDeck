@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.18 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.19 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots.
 Pass --ai-panel-only after the exe path to exercise the WPF page in an isolated profile.
 Pass --close-only after the exe path to run the window-close checks separately."""
@@ -508,7 +508,7 @@ def hover(s,x,y,leave=False):
         post(s.w,0x02A3,0,0)
 
 @contextmanager
-def private_documents(count,unsaved=False):
+def private_documents(count,unsaved=False,blocked=False):
     """Real top-level windows, all on one isolated worker. Only the fixture can approve a close."""
     cls='TestDocuments'+secrets.token_hex(12)
     default=api(user,'DefWindowProcW',c_ssize_t,HWND,UINT,WPARAM,LPARAM)
@@ -521,6 +521,11 @@ def private_documents(count,unsaved=False):
 
     @WINFUNCTYPE(c_ssize_t,HWND,UINT,WPARAM,LPARAM)
     def proc(w,msg,wp,lp):
+        if msg==0x8000+19 and blocked and w in documents:
+            # Only the wizard can decide when it is safe to close again.
+            menu=api(user,'GetSystemMenu',HANDLE,HWND,BOOL)(w,False)
+            api(user,'EnableMenuItem',UINT,HANDLE,UINT,UINT)(menu,0xf060,0)
+            return 0
         if msg==0x10 and w in documents:  # WM_CLOSE
             requests.append((w,bool(iconic(w))))
             if unsaved and not cancels:
@@ -548,6 +553,9 @@ def private_documents(count,unsaved=False):
                 w=new_window(0x40000,cls,'Test document '+str(i),0x00CF0000,
                              36+16*i,36+16*i,800,500,None,None,instance,None)
                 assert own_fixture(w)
+                if blocked:
+                    menu=api(user,'GetSystemMenu',HANDLE,HWND,BOOL)(w,False)
+                    assert menu and api(user,'EnableMenuItem',UINT,HANDLE,UINT,UINT)(menu,0xf060,1)!=0xffffffff
                 documents.append(w)
                 show_window(w,0)
                 show_window(w,7)  # SW_SHOWMINNOACTIVE
@@ -665,6 +673,94 @@ def check_close_windows(s,regions):
         assert [x[0] for x in requests]==[w,w] and settings()==guard
     leave()
     dock_at('only guard remains',base,0)
+
+    enabled=api(user,'IsWindowEnabled',BOOL,HWND)
+    iconic=api(user,'IsIconic',BOOL,HWND)
+    # Keep a real #32770 save prompt open on the inactive desktop. A
+    # second close must surface the prompt without clicking any of its buttons.
+    with private_documents(1,unsaved=True) as (windows,requests,cancel,cancels):
+        w=windows()[0]
+        menu_close(dock_at('modal owner initially minimized',base,1),False)
+        until('modal is blocking its owner',lambda:len(windows(True))==1 and not enabled(w))
+        modal=windows(True)[0]
+        leave()
+        z=dock_at('disabled owner is represented once',base,1)
+        z.click(*last(z))
+        until('click on icon restores the waiting dialog',lambda: not iconic(w) and not iconic(modal) and enabled(modal))
+        # GetGUIThreadInfo must run on the fixture desktop. The caller
+        # that drives the suite is deliberately on a different desktop.
+        def modal_active():
+            result=queue.Queue()
+            def read_focus():
+                try:
+                    if not set_thread_desktop(desk):raise WinError(get_last_error())
+                    assert_private_thread()
+                    info=GuiInfo()
+                    info.size=sizeof(info)
+                    pid=DWORD()
+                    tid=getpid(modal,byref(pid))
+                    assert tid and pid.value==os.getpid()
+                    if not gui_info(tid,byref(info)):raise WinError(get_last_error())
+                    result.put(info.active)
+                except BaseException as error:
+                    result.put(error)
+            reader=threading.Thread(target=read_focus,daemon=True)
+            reader.start()
+            active=result.get(timeout=2)
+            reader.join(1)
+            if isinstance(active,BaseException): raise active
+            return active==modal
+        until('active window is the prompt, not disabled owner',modal_active)
+        assert windows(True)==[modal] and requests==[(w,True)] and not cancels
+        leave()
+        menu_close(dock_at('modal parent close requested',base,1),False)
+        time.sleep(.6)
+        assert windows(True)==[modal] and requests==[(w,True)] and not cancels and not enabled(w)
+        assert cancel()
+        until('only fixture cancels prompt',lambda:cancels==[w] and enabled(w))
+        leave()
+        menu_close(dock_at('unblocked document',base,1),False)
+        until('parent closable after prompt',lambda:not windows())
+        assert [x[0] for x in requests]==[w,w] and settings()==guard
+    leave()
+    dock_at('prompt and owner both removed',base,0)
+
+    # A disabled close on a busy setup wizard must survive both menu and
+    # preview requests. Only the fixture can enable its close command.
+    with private_documents(1,blocked=True) as (windows,requests,_,_):
+        w=windows()[0]
+        menu_close(dock_at('setup with disabled system close',base,1),False)
+        until('disabled close brings wizard forward',lambda: not iconic(w))
+        time.sleep(.55)
+        assert windows()==[w] and not requests and settings()==guard
+        leave()
+        z=dock_at('disabled wizard remains accessible',base,1)
+        hover(z,*last(z))
+        p=observe('wizard preview',lambda a:len(a.bands)==2 and a.bands[0][3]-a.bands[0][1]>75*a.k,6)
+        l,t,r,b=p.bands[0]
+        x,y=r-round(16*p.k),t+round(16*p.k)
+        hover(p,x,y)
+        time.sleep(.25)
+        p.click(x,y)
+        time.sleep(.65)
+        assert windows()==[w] and not requests and settings()==guard
+        leave()
+        assert w in windows() and send(w,0x8000+19,0,0)
+        menu_close(dock_at('wizard re-enables closing',base,1),False)
+        until('wizard accepts one close when enabled',lambda:not windows())
+        assert requests==[(w,False)],requests
+        leave()
+    dock_at('wizard closed after enabling',base,0)
+    # A second wizard finishes on its own after refusing a user close.
+    with private_documents(1,blocked=True) as (windows,requests,_,_):
+        w=windows()[0]
+        menu_close(dock_at('independently finishing wizard',base,1),False)
+        until('finish pending on recovered wizard',lambda: not iconic(w))
+        time.sleep(.55)
+        assert not requests and windows()==[w]
+        leave()
+    dock_at('wizard released by fixture only',base,0)
+    log('PASS: blocking modal, icon restore, disabled close, wizard preview and independent exit')
 
     for middle in (False,True):
         with private_documents(2) as (windows,requests,_,_):

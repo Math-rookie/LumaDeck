@@ -1,4 +1,4 @@
-# LumaDeck 0.2.18
+# LumaDeck 0.2.19
 
 Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。两部分的许可和声明分别保留在 Dock 和 Island 目录中。
 
@@ -94,6 +94,7 @@ Codex 日志使用紧凑的记录标识，保留原时间、时区偏移和去�
 - 全新安装默认采用「上岛下栏」和「悬浮横线」。Dock 显示固定应用和普通窗口，包括已最小化的窗口。悬停预览按各窗口的宽高比调整画面，只保留一圈细边，不另加标题栏。点击设置窗口的缩略图可唤回原来的设置页，最小化时也可用 Dock 图标还原。窗口多到放不下缩略图时，改用可滚动的窗口名称列表。点击多窗口应用默认「预览全部」，也可在「应用与窗口」中选择「循环切换」或「独立图标」。
 - 右键点击 Dock 中运行的应用，选择「关闭窗口」。同一图标下有多个窗口时，可选「关闭所有窗口」，只对打开菜单时该组已有的窗口生效。「独立图标」模式下只关闭对应窗口。
 - 要单独关闭预览中的窗口，把鼠标移到缩略图上，点击右上角的 ×，或用鼠标中键点击预览。窗口较多时，列表中的每一行也支持这两种操作。LumaDeck 发送正常的 Windows 关闭请求。保存提示、取消关闭或最小化到托盘由应用处理。同一窗口中的多个文档标签页会一起交给应用处理。
+- **管理员窗口和安装向导**　点击图标或预览会优先切到等待操作的对话框。若关闭被禁用、系统拒绝请求或窗口没有响应，Dock 会短暂提示下一步。可按 Alt + Tab 切到原窗口处理。不会强制结束安装、自动回答保存提示或代替用户确认 Windows 授权。
 - 微信或 QQ 仍在运行并驻留托盘时，若能匹配到已安装的客户端，Dock 会临时补上缺少的图标。该入口随托盘项消失，不改动固定列表。图标颜色不能用于判断登录状态或未读消息。
 
 ### 使用「∧」托盘浮层
@@ -181,7 +182,7 @@ ISCC.exe .\Installer\LumaDeck.iss
 更新客户端只接受此项目正式发布渠道的 Windows x64 版本。发布者使用 PowerShell 7 在原签名电脑、原 Windows 账户下运行下列命令。脚本只生成本地清单，不联网。正式发布时，标签使用 v 加三段版本号，安装包、签名清单和对应源码一同附在同一正式 Release 上。旧客户端仍需手动安装首个支持此功能的版本。
 
 ~~~powershell
-.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.18
+.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.19
 dotnet run --project .\tests\UpdateChecks\UpdateChecks.csproj -c Release -- .\outputs\LumaDeck-Setup.exe
 ~~~
 

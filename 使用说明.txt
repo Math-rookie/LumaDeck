@@ -1,4 +1,4 @@
-LumaDeck 0.2.18 · Windows x64 安装版
+LumaDeck 0.2.19 · Windows x64 安装版
 
 安装与卸载
 双击 LumaDeck-Setup.exe，安装到当前用户的 %LOCALAPPDATA%\Programs\LumaDeck。默认创建桌面和开始菜单快捷方式。个人设置保存在安装目录的 LumaDeck.data 中，与便携版和 BrimDeck 分开。
@@ -73,6 +73,7 @@ LumaDeck 0.2.18 · Windows x64 安装版
 2. 同一软件打开了多个窗口，默认点击图标即可预览全部，也可右键选择「所有窗口」。窗口太多时，改用可滚动的窗口名称列表。在「LumaDeck 设置 → 应用与窗口」中，可改为「循环切换」或「独立图标」，也可调整「悬停预览」。
 3. 右键点击 Dock 中运行的应用，选择「关闭窗口」。同一图标下有多个窗口时，可选「关闭所有窗口」，只对打开菜单时该组已有的窗口生效。「独立图标」模式下只关闭对应窗口。
 4. 要单独关闭预览中的窗口，把鼠标移到缩略图上，点击右上角的 ×，或用鼠标中键点击预览。窗口较多时，列表中的每一行也支持这两种操作。LumaDeck 发送正常的 Windows 关闭请求。保存提示、取消关闭或最小化到托盘由应用处理。同一窗口中的多个文档标签页会一起交给应用处理。
+- 管理员窗口和安装向导　点击图标或预览会优先切到等待操作的对话框。若关闭被禁用、系统拒绝请求或窗口没有响应，Dock 会短暂提示下一步。可按 Alt + Tab 切到原窗口处理。不会强制结束安装、自动回答保存提示或代替用户确认 Windows 授权。
 5. 微信或 QQ 关掉窗口后仍在运行并驻留托盘时，若能匹配到已安装的客户端，Dock 会临时补上该应用的图标。点击可尝试打开客户端。托盘项消失后，临时入口也会消失，不会改动固定列表。
 
 用「∧」查看后台应用
@@ -134,4 +135,4 @@ Antigravity 实时额度使用官方 CLI 当前登录的账号。请安装或更
 右键点击日期或状态栏图标，选择「退出 LumaDeck」。也可以运行 LumaDeck.exe --quit。正常退出或主程序意外终止后，LumaGuard.exe 会尝试恢复本次隐藏的任务栏和工作区。请勿同时强制结束守护进程。若显示设置、资源管理器或工作区已变化，守护进程会避免覆盖新的状态。
 
 来源与许可
-Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.18-source.zip。
+Dock 基于 Smooth 0.7.1，许可见 LICENSE.txt。顶部组件基于 BrimDeck Lite 1.4.4-lite.5，许可和声明见 Island 下的 LICENSE、NOTICE.txt 和 ThirdPartyNotices.txt。对应源码包为 LumaDeck-0.2.19-source.zip。

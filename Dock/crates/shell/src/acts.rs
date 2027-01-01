@@ -33,6 +33,19 @@ pub(crate) fn desktop_companion(name: &str) -> bool {
     name.contains("lumaisland") || name.contains("lumadeck") || name.contains("brimdeck") || name.contains("perchlite") || matches!(stem, "smooth" | "smoothpreview" | "smoothlite" | "smoothtrial")
 }
 
+// The installer and its extracted Inno Setup window can contain the name
+// of the Dock. This exception applies to an existing window only, never to
+// launching a shortcut or terminating a background process.
+fn own_setup(exe: &str) -> bool {
+    let file = exe.rsplit(['\\', '/']).next().unwrap_or_default();
+    file.eq_ignore_ascii_case("LumaDeck-Setup.exe") || file.eq_ignore_ascii_case("LumaDeck-Setup.tmp")
+}
+
+pub(crate) enum WindowCheck {
+    Switch(isize, u32, Option<wins::WindowIssue>),
+    Close(isize, u32),
+}
+
 fn local_panel(w: &What) -> bool {
     matches!(
         w,
@@ -131,7 +144,75 @@ impl App {
     }
 
     fn ordinary_window(&self, h: isize) -> bool {
-        self.st.wins.iter().any(|w| w.hwnd == h && !desktop_companion(&w.exe) && !desktop_companion(&w.aumid) && self.st.owner.get(&h).is_none_or(|id| self.ordinary_app(id)))
+        self.st.wins.iter().any(|w| w.hwnd == h && (own_setup(&w.exe) || !desktop_companion(&w.exe) && !desktop_companion(&w.aumid) && self.st.owner.get(&h).is_none_or(|id| self.ordinary_app(id))))
+    }
+
+    // Only the most recent user action may leave a tip. A later timer
+    // observes the outcome, it never re-activates or closes anything.
+    fn clear_window_feedback(&mut self) {
+        self.window_check = None;
+        self.cancel(Tick::WindowCheck);
+        self.cancel(Tick::WindowTip);
+        if self.shown.window_tip.take().is_some() {
+            self.dirty |= topic::VIEW;
+        }
+    }
+
+    fn switch_window(&mut self, h: isize, pid: u32, issue: Option<wins::WindowIssue>) {
+        self.clear_window_feedback();
+        let switched = wins::switch_from_dock(h, pid);
+        self.window_check = Some(WindowCheck::Switch(h, pid, issue));
+        self.after(Tick::WindowCheck, if switched { 260 } else { 50 });
+    }
+
+    fn show_window(&mut self, h: isize) {
+        if let Some(pid) = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.pid) {
+            self.switch_window(h, pid, None);
+        }
+    }
+
+    pub(crate) fn check_window_action(&mut self) {
+        use wins::WindowIssue::*;
+        let (h, pid, issue, posted) = match self.window_check.take() {
+            Some(WindowCheck::Switch(h, pid, issue)) => (h, pid, issue, false),
+            Some(WindowCheck::Close(h, pid)) => (h, pid, None, true),
+            None => return,
+        };
+        let Some(front) = wins::dock_foreground(h, pid) else {
+            self.after(Tick::Windows, 40);
+            return;
+        };
+        // A posted message can also be ignored or prompt for confirmation.
+        // Never send a second close or bring back a minimized or hidden app.
+        let text = if posted {
+            if wins::minimized(h) || !wins::stays(h) {
+                return;
+            }
+            "已请求关闭，如需确认请在原窗口操作"
+        } else {
+            match (front, issue) {
+                (_, Some(Busy)) => "窗口暂时未响应，请稍后再试",
+                (_, Some(SystemPrompt)) => "请在 Windows 授权窗口中自行选择",
+                (false, Some(Denied | NotSent | CloseDisabled)) => "无法直接关闭，请按 Alt + Tab 切到原窗口处理",
+                (false, Some(Dialog)) => "请按 Alt + Tab 切到等待确认的对话框",
+                (false, None) if wins::hung(h) => "窗口暂时未响应，请稍后再试",
+                (false, None) => "未能切换窗口，请按 Alt + Tab",
+                (true, Some(Dialog)) => "请先处理当前对话框",
+                (true, Some(CloseDisabled)) => "此窗口暂不允许关闭，请在窗口内操作",
+                (true, Some(Denied)) => "系统限制了关闭操作，请在原窗口中关闭",
+                (true, Some(NotSent)) => "关闭请求未送达，请在原窗口中关闭",
+                (true, None) => return,
+            }
+        };
+        if self.game || self.shown.menu.is_some() || self.shown.panel.is_some() && !self.soft {
+            return;
+        }
+        let monitor = self.here();
+        let Some(screen) = self.screen(monitor) else { return };
+        let from = smooth_core::rect(screen.ctx.w * 0.5, screen.ctx.h - 1.0, 0.0, 1.0);
+        self.shown.window_tip = Some(crate::overlay::Panel { what: What::Tip(text.into()), monitor, from });
+        self.later(Tick::WindowTip, 3600);
+        self.dirty |= topic::VIEW;
     }
 
     fn can_close_window(&self, h: isize) -> bool {
@@ -162,10 +243,22 @@ impl App {
         }
         self.leave_menu();
         self.close(true);
+        self.clear_window_feedback();
+        let mut blocked = None;
+        let individual = targets.len() == 1;
         for (h, pid) in targets {
             if self.can_close_window(h) {
-                wins::close(h, pid);
+                if let Some(reason) = wins::close(h, pid) {
+                    blocked.get_or_insert((h, pid, reason));
+                } else if individual && wins::exists(h) && (wins::class(util::hwnd(h)) == "#32770" || wins::elevated(pid)) {
+                    self.window_check = Some(WindowCheck::Close(h, pid));
+                    self.after(Tick::WindowCheck, 850);
+                }
             }
+        }
+        // One blocked member must not prevent ordinary closes or cycle focus through a group.
+        if let Some((h, pid, reason)) = blocked {
+            self.switch_window(h, pid, Some(reason));
         }
         self.after(Tick::Windows, 150);
     }
@@ -668,7 +761,7 @@ impl App {
             }
             Act::Window(h) if self.ordinary_window(h) => {
                 self.close(false);
-                wins::activate(h);
+                self.show_window(h);
             }
             Act::Timer(s) => self.timer(Timer::new(s, false)),
             Act::Focus => self.timer(Timer::new(self.st.cfg.home.focus_minutes * 60, true)),
@@ -779,13 +872,14 @@ impl App {
             }
             return;
         }
-        if w.is_empty() || !self.ordinary_app(id) || !w.iter().all(|h| self.ordinary_window(*h)) {
+        if w.is_empty() || !w.iter().all(|h| self.ordinary_window(*h)) {
             return;
         }
         let front = w.iter().position(|h| *h == self.st.active);
         let away = front.is_some_and(|i| wins::minimized(w[i]));
         match front.filter(|_| !away) {
-            Some(i) if w.len() == 1 => {
+            Some(i) if w.len() == 1 && self.st.wins.iter().any(|a| a.hwnd == w[i] && wins::dock_minimizable(a.hwnd, a.pid)) => {
+                self.clear_window_feedback();
                 self.close(false);
                 self.poke(id, Poke::Dip);
                 wins::minimize(w[i]);
@@ -794,12 +888,12 @@ impl App {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.show_window(*w.last().unwrap());
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(w[0]);
+                self.show_window(w[0]);
             }
         }
     }
@@ -921,6 +1015,11 @@ mod preview {
             assert!(desktop_companion(name));
         }
         assert!(!desktop_companion(r"C:\Windows\notepad.exe"));
+        assert!(own_setup(r"C:\Temp\LumaDeck-Setup.exe"));
+        assert!(own_setup(r"C:\Temp\LUMADECK-SETUP.tmp"));
+        assert!(!own_setup(r"C:\LumaDeck-Setup.exe\LumaDeck.exe"));
+        assert!(!own_setup(r"C:\Temp\BrimDeck.exe"));
+        assert!(desktop_companion("LumaDeck-Setup.exe")); // launch guard remains in force
     }
 
     #[test]
