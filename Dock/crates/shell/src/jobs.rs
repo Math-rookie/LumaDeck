@@ -45,6 +45,8 @@ pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 pub enum Msg {
     /// Received only from the private stdout of our own settings window.
     DeckSetting(u32, String),
+    /// Received only from the private stdout of our own hosted Melos music companion.
+    MusicEvent(u32, String),
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
@@ -52,6 +54,16 @@ pub enum Msg {
     Players(Vec<os::media::Player>),
     /// Recordings of the song with that key; `None` if nobody answered.
     Songs(String, Option<Vec<Song>>),
+    /// Pure-Rust online lyrics (Kugou KRC -> NetEase -> LRCLIB) for song key.
+    LyricsFetched(String, Option<Arc<[smooth_core::lyrics::Line]>>),
+    /// Fallback album cover fetched online for song key.
+    CoverFetched(String, Option<Arc<Pixels>>),
+    /// Parsed `Island\usage-last-seen.json` AI usage history.
+    UsageHistory(Vec<smooth_core::ai_history::ProviderUsage>),
+    /// Refreshed online model pricing catalog result.
+    PricingRefreshed(Result<smooth_core::pricing::PricingCatalog, String>),
+    /// Lazy per-process non-loopback network rates from ETW.
+    ProcNet(os::proc_net::ProcNetState, Vec<os::proc_net::ProcNetRate>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     /// A key has changed the brightness, or could do no more.
@@ -478,8 +490,65 @@ pub fn songs(link: &Link, key: String, url: String) {
             Err(e) if os::web::missing(&e) => Some(vec![]),
             Err(_) => None,
         };
-        link.send(Msg::Songs(key, found))
+        link.send(Msg::Songs(key, found));
     });
+}
+pub fn fetch_lyrics_and_cover(link: &Link, key: String, title: String, artist: String, duration: f64, need_cover: bool) {
+    let link = link.clone();
+    thread("lyrics-rust", move || {
+        let lines = os::lyrics_fetch::fetch_lyrics(&title, &artist, duration).map(|f| f.lines);
+        link.send(Msg::LyricsFetched(key.clone(), lines));
+        if need_cover {
+            let cover = os::lyrics_fetch::fetch_cover(&title, &artist);
+            link.send(Msg::CoverFetched(key, cover));
+        }
+    });
+}
+pub fn reload_usage_history(link: &Link) {
+    let link = link.clone();
+    thread("ai-usage", move || {
+        link.send(Msg::UsageHistory(crate::ai_usage::load_usage_history()));
+    });
+}
+pub fn refresh_pricing(link: &Link, today_iso: String) {
+    let link = link.clone();
+    thread("ai-pricing", move || {
+        link.send(Msg::PricingRefreshed(crate::ai_usage::refresh_online_pricing(&today_iso)));
+    });
+}
+pub fn proc_net(link: &Link) -> Sender<Option<bool>> {
+    let (tx, rx) = channel::<Option<bool>>();
+    let link = link.clone();
+    thread("proc-net", move || {
+        let mut sampler = os::proc_net::Sampler::default();
+        let mut active = false;
+        while let Ok(mut cmd) = rx.recv() {
+            while let Ok(next) = rx.try_recv() {
+                cmd = next;
+            }
+            match cmd {
+                Some(true) => {
+                    if !active {
+                        sampler.set_wanted(true);
+                        active = true;
+                    }
+                    let (st, rates) = sampler.sample_top(12);
+                    link.send(Msg::ProcNet(st, rates));
+                }
+                Some(false) | None => {
+                    if active {
+                        sampler.set_wanted(false);
+                        active = false;
+                    }
+                    link.send(Msg::ProcNet(os::proc_net::ProcNetState::Inactive, Vec::new()));
+                }
+            }
+        }
+        if active {
+            sampler.set_wanted(false);
+        }
+    });
+    tx
 }
 pub fn towns(link: &Link, name: &str) {
     // It knows `zh`, but not `zh-tw`.

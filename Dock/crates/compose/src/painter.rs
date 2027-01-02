@@ -667,6 +667,39 @@ impl<'a> Painter<'a> {
         let to = r(self.at(a).center(b.w as f32 * k, b.h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
+    /// Draw `s` using a horizontal linear gradient brush (used for karaoke syllable lyrics).
+    pub fn text_gradient(&self, s: &str, a: Rect, t: TextStyle, stops: &[(f32, Color)]) {
+        if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let a_at = self.at(a);
+        let Some(b) = self.gradient(stops, (a_at.x, a_at.cy()), (a_at.right(), a_at.cy())) else { return };
+        unsafe {
+            let sh = &self.gfx.shared;
+            let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false, false) else { return };
+            let utf: Vec<u16> = s.encode_utf16().collect();
+            let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a_at.w, a_at.h) else { return };
+            self.dc.DrawTextLayout(v2(a_at.x, a_at.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+    /// Draw inside a rotation transform around `(cx, cy)` (angle in degrees).
+    pub fn rotated(&self, cx: f32, cy: f32, angle_deg: f32, draw: impl FnOnce(&Self)) {
+        let (s, c) = angle_deg.to_radians().sin_cos();
+        let rot = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s, M32: cy - cx * s - cy * c };
+        // Direct2D applies `rot` in DIP space before `self.base`.
+        let mut combined = Matrix3x2 {
+            M11: rot.M11 * self.base.M11 + rot.M12 * self.base.M21,
+            M12: rot.M11 * self.base.M12 + rot.M12 * self.base.M22,
+            M21: rot.M21 * self.base.M11 + rot.M22 * self.base.M21,
+            M22: rot.M21 * self.base.M12 + rot.M22 * self.base.M22,
+            M31: rot.M31 * self.base.M11 + rot.M32 * self.base.M21 + self.base.M31,
+            M32: rot.M31 * self.base.M12 + rot.M32 * self.base.M22 + self.base.M32,
+        };
+        unsafe { self.dc.SetTransform(&combined) };
+        draw(self);
+        combined = self.base;
+        unsafe { self.dc.SetTransform(&combined) };
+    }
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
         let r = self.at(r);

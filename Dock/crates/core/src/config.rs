@@ -129,8 +129,8 @@ choice!(
     Symbol { Clock, Weather, Network, Sound, Battery, Microphone, Camera }
 );
 choice!(
-    /// When the battery has its percentage next to it.
-    Percentage { Always, Low, Never }
+    /// Where the battery shows its percentage: outside, inside the icon, only when low, or never.
+    Percentage { Always, Inside, Low, Never }
 );
 choice!(
     /// The date on the bar: `Thu 14`, the short one of Windows, or that one with the day of the week in front.
@@ -437,6 +437,24 @@ pub struct General {
     pub dock_rules: BTreeMap<String, u8>,
     /// Persist the user's choice, never the live state of the Windows taskbar.
     pub smart_immersion: bool,
+    /// Hosted Melos music & lyrics companion.
+    pub music_enabled: bool,
+    pub music_global_lyrics: bool,
+    pub music_global_locked: bool,
+    pub music_global_fullscreen: bool,
+    pub music_global_hover_fade: bool,
+    /// Saved horizontal center ratio [0.0, 1.0] for the Dock music capsule (None = bottom-left slot).
+    pub music_dock_x: Option<f32>,
+    /// Saved normalized (x, y) for floating desktop lyrics (None = bottom-center).
+    pub music_global_pos: Option<(f32, f32)>,
+    /// Pure-Rust top thin-strip dynamic island settings.
+    pub island_line_w: f32,
+    pub island_line_h: f32,
+    pub island_hover_delay_ms: u32,
+    pub island_monitor_tab: bool,
+    pub island_usage_tab: bool,
+    pub island_proc_net: bool,
+    pub island_live_quota: bool,
     pub replace_taskbar: bool,
     pub win_key: bool,
     pub alt_tab: bool,
@@ -583,6 +601,8 @@ pub struct Bar {
     pub tray_hidden: Vec<String>,
     /// An arrow next to the pinned ones opens the others, instead of the quick settings.
     pub tray_arrow: bool,
+    /// One-time default pin seed for Honor PC Manager on first detection.
+    pub honor_tray_seeded: bool,
 }
 
 /// Where a screen differs from the others. What is not said here follows the settings for all of them.
@@ -1152,6 +1172,20 @@ impl Default for General {
             desktop_corner: true,
             dock_rules: BTreeMap::new(),
             smart_immersion: true,
+            music_enabled: true,
+            music_global_lyrics: true,
+            music_global_locked: false,
+            music_global_fullscreen: false,
+            music_global_hover_fade: true,
+            music_dock_x: None,
+            music_global_pos: None,
+            island_line_w: 56.0,
+            island_line_h: 4.0,
+            island_hover_delay_ms: 80,
+            island_monitor_tab: true,
+            island_usage_tab: true,
+            island_proc_net: true,
+            island_live_quota: false,
             replace_taskbar: true,
             win_key: true,
             alt_tab: true,
@@ -1245,6 +1279,7 @@ impl Default for Bar {
             by_tray: vec![],
             tray_hidden: vec![],
             tray_arrow: false,
+            honor_tray_seeded: false,
         }
     }
 }
@@ -1651,6 +1686,16 @@ mod tests {
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(saved.bar.middle_click_closes);
         assert!(!saved.bar.magnify);
+    }
+
+    #[test]
+    fn luma_honor_tray_seed_flag_defaults_false_and_round_trips() {
+        let old = Config::parse("[bar]\nmagnify = false");
+        assert!(!old.bar.honor_tray_seeded);
+        let mut seeded = old.clone();
+        seeded.bar.honor_tray_seeded = true;
+        let saved = Config::parse(&toml::to_string_pretty(&seeded).unwrap());
+        assert!(saved.bar.honor_tray_seeded);
     }
 
     #[test]

@@ -149,6 +149,12 @@ pub enum Tick {
     Start,
     /// Has a program done something about the click on its message?
     Answer,
+    /// Drives native Rust music capsule & floating desktop lyrics while playing.
+    MusicOverlay,
+    /// Hover delay before expanding the top thin strip into IslandHub.
+    IslandHover,
+    /// Lazy ETW per-process network rate sampling while Monitor+Network is open.
+    ProcNet,
 }
 
 struct TrayMenu {
@@ -243,6 +249,7 @@ pub struct Services {
     pub light: Sender<power::Cmd>,
     pub power: Sender<power::Pick>,
     pub stats: Sender<Option<stats::Ask>>,
+    pub proc_net: Sender<Option<bool>>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -416,6 +423,9 @@ pub struct App {
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
     classic: crate::classic::Classic,
+    pub(crate) music: crate::music::Music,
+    music_overlay: crate::music_overlay::MusicOverlay,
+    media_started: bool,
     trial_bar: Option<crate::trial_bar::TrialBar>,
     immersion: crate::immersion::Control,
     quit: bool,
@@ -524,9 +534,15 @@ impl App {
         st.contrast = util::contrast();
         st.battery = power::battery();
         // Unconnected command channels keep disabled services from touching the OS.
+        let media_started = st.installed && st.cfg.general.music_enabled && !run.hands_off;
+        let media_tx = if media_started {
+            media::start(link.post(Msg::Track), link.post(Msg::Players))
+        } else {
+            std::sync::mpsc::channel().0
+        };
         let to = Services {
             audio: std::sync::mpsc::channel().0,
-            media: std::sync::mpsc::channel().0,
+            media: media_tx,
             net: std::sync::mpsc::channel().0,
             notes: None,
             badges: None,
@@ -535,9 +551,12 @@ impl App {
             light: std::sync::mpsc::channel().0,
             power: std::sync::mpsc::channel().0,
             stats: jobs::stats(&link),
+            proc_net: jobs::proc_net(&link),
             clips: std::sync::mpsc::channel().0,
             loader: Loader::new(&link),
         };
+        st.pricing = crate::ai_usage::load_pricing();
+        st.ai_reminders = crate::ai_usage::load_ai_reminder_enabled();
         let writer = {
             let link = link.clone();
             store::Writer::new(move |p| link.send(Msg::NotSaved(p.to_path_buf())))
@@ -641,11 +660,15 @@ impl App {
             memory: Default::default(),
             pins_were: vec![],
             classic: Default::default(),
+            music: Default::default(),
+            music_overlay: Default::default(),
+            media_started,
             trial_bar: if crate::installed() { None } else { crate::trial_bar::TrialBar::attached() },
             immersion: crate::immersion::Control::new(),
             quit: false,
         };
         a.st.classic_open = a.classic.sync(&a.st.cfg.general, &a.link);
+        jobs::reload_usage_history(&a.link);
         a.look();
         a.windows();
         a.build()?;
@@ -654,6 +677,9 @@ impl App {
         }
         // Observe ordinary window-list changes without registering as a taskbar.
         a.st.trial_toggle = a.trial_bar.is_some();
+        if a.st.installed && !a.immersion.fixture && (crate::immersion::has_orphan_lease() || (a.st.cfg.general.smart_immersion && crate::immersion::has_legacy_orphan_marker())) {
+            let _ = a.immersion.recover_if_needed(a.st.cfg.general.smart_immersion);
+        }
         if (a.st.installed && a.st.cfg.general.smart_immersion) || (!a.st.installed && a.immersion.fixture) {
             a.st.smart_requested = true;
             a.after(Tick::Immersion, 0);
@@ -759,6 +785,9 @@ impl App {
             self.link.awake();
             while let Ok(m) = self.rx.try_recv() {
                 self.message(m);
+            }
+            if crate::music_overlay::take_dirty() {
+                self.sync_music();
             }
             while let Ok(sample) = self.dock_status.updates.try_recv() {
                 if self.st.dock_sound != sample.sound {
@@ -891,7 +920,7 @@ impl App {
         self.visible && self.screens.iter().any(|s| s.side == Side::Here && s.bar.iter().any(|b| which(b.0)))
     }
     /// Start and stop whatever costs something, depending on what is on show.
-    fn demand(&mut self) {
+    pub(crate) fn demand(&mut self) {
         self.media_keys();
         // A hidden status island stops sampling sound and network only.
         if !self.st.cfg.bar.badges {
@@ -911,7 +940,8 @@ impl App {
         };
         let merged = self.st.cfg.general.fusion == smooth_core::config::FusionLayout::Merged;
         let compact = self.st.cfg.general.show_load && self.shows(|i| i == Island::Pill || (merged && i == Island::Launcher));
-        let dashboard = matches!(self.panel(), Some(What::Home));
+        let dashboard = matches!(self.panel(), Some(What::Home))
+            || (matches!(self.panel(), Some(What::IslandHub)) && matches!(self.st.island_tab, IslandTab::Monitor | IslandTab::Processes));
         if let Some(ms) = measure_every(compact, dashboard || widget.is_some_and(|i| i != Island::Network && i.meter()), self.game, self.looks) {
             if !self.waiting(Tick::Stats) {
                 self.after(Tick::Stats, ms);
@@ -983,7 +1013,9 @@ impl App {
         }
         // Also during a game: a screen that it covers shows no wave, and the others are still looked at. While the keys of
         // the music are there, the wave is only away for a moment.
-        let wave = self.st.keys.is_some() || self.screens.iter().any(|s| s.has_wave());
+        let wave = self.st.keys.is_some()
+            || self.screens.iter().any(|s| s.has_wave())
+            || (self.st.cfg.general.music_enabled && self.music_overlay.any_visible());
         let dance = self.visible && playing && !self.motion.reduced && !self.st.saving() && wave;
         let player = self.st.track.as_ref().filter(|_| dance).map(|t| t.app.clone());
         if player != self.listening {
@@ -1009,6 +1041,30 @@ impl App {
                 self.dirty |= topic::TRAY;
             }
             Tick::Immersion => self.sync_immersion(),
+            Tick::MusicOverlay => self.sync_music(),
+            Tick::IslandHover => {
+                if self.st.cfg.general.classic_island
+                    && matches!(self.st.cfg.general.fusion, smooth_core::config::FusionLayout::Split | smooth_core::config::FusionLayout::Top)
+                    && self.panel() != Some(&What::IslandHub)
+                    && matches!(self.hover, Some((_, Slot::Bar(Island::Pill), _)))
+                {
+                    if let Some((win, _, _)) = self.hover {
+                        if let Some(n) = self.index(win) {
+                            let mon = self.screens[n].m.id;
+                            let from = self.screens[n].island(Island::Pill).unwrap_or_default();
+                            self.open_soft(What::IslandHub, mon, from);
+                        }
+                    }
+                }
+            }
+            Tick::ProcNet => {
+                if self.panel() == Some(&What::IslandHub) && self.st.island_tab == IslandTab::Processes && self.st.monitor_sort == MonitorSort::Network && self.st.cfg.general.island_proc_net {
+                    let _ = self.to.proc_net.send(Some(true));
+                    self.after(Tick::ProcNet, 1200);
+                } else {
+                    let _ = self.to.proc_net.send(Some(false));
+                }
+            }
             Tick::DockStatus => {
                 if !self.quick_fixture() && self.shows(|i| i == Island::Status) {
                     self.dock_status.refresh();
@@ -1072,11 +1128,19 @@ impl App {
                     gpu: card || gpu,
                     card: self.st.cfg.bar.card.clone(),
                     celsius: card || gpu && self.st.cfg.bar.gpu == GpuShows::Temperature,
-                    top: match widget {
-                        Some(Island::Memory) => Some(stats::By::Memory),
-                        Some(Island::Cpu) => Some(stats::By::Cpu),
-                        Some(Island::Gpu) => Some(stats::By::Gpu),
-                        _ => None,
+                    top: if matches!(self.panel(), Some(What::IslandHub)) && self.st.island_tab == IslandTab::Processes {
+                        match self.st.monitor_sort {
+                            MonitorSort::Memory => Some(stats::By::Memory),
+                            MonitorSort::Gpu => Some(stats::By::Gpu),
+                            MonitorSort::Cpu | MonitorSort::Network => Some(stats::By::Cpu),
+                        }
+                    } else {
+                        match widget {
+                            Some(Island::Memory) => Some(stats::By::Memory),
+                            Some(Island::Cpu) => Some(stats::By::Cpu),
+                            Some(Island::Gpu) => Some(stats::By::Gpu),
+                            _ => None,
+                        }
                     }
                     .map(|by| (by, self.st.wins.iter().map(|w| w.pid).collect())),
                 };
@@ -1666,13 +1730,21 @@ impl App {
 
     fn track(&mut self, t: Option<media::Track>) {
         let st = &mut self.st;
+        let new_key = t.as_ref().map(song_key).unwrap_or_default();
+        let song_changed = new_key != st.lyrics_key;
+        if song_changed {
+            st.lyrics_key = new_key.clone();
+            st.lyrics = None;
+            st.cover = None;
+        }
         match t.as_ref().and_then(|t| t.cover.as_ref()) {
             Some(p) if st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, p)) => {}
             Some(p) => {
                 let tint = smooth_core::color::accent(&p.rgba());
                 st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
             }
-            None => st.cover = None,
+            None if song_changed => st.cover = None,
+            None => {}
         }
         // Whoever points at the pill sees the song, and it is not to jump under the pointer.
         if let Some(d) = st.song_news(t.as_ref()).filter(|_| st.keys.is_none()) {
@@ -1682,12 +1754,23 @@ impl App {
             }
         }
         st.silent = t.as_ref().filter(|t| !t.playing).map(|_| st.silent.unwrap_or_else(Instant::now));
+        let need_fetch = song_changed && !new_key.is_empty() && st.installed && st.cfg.general.music_enabled && !self.run.hands_off;
+        let fetch_args = need_fetch.then(|| {
+            let tr = t.as_ref().unwrap();
+            (new_key, tr.title.clone(), tr.artist.clone(), tr.duration, st.cover.is_none())
+        });
         st.track = t;
         self.dirty |= topic::MEDIA;
-        self.lyrics();
+        if let Some((k, title, artist, dur, need_cover)) = fetch_args {
+            jobs::fetch_lyrics_and_cover(&self.link, k, title, artist, dur, need_cover);
+        } else {
+            self.lyrics();
+        }
         if self.st.track.is_none() && self.panel() == Some(&What::Player) {
             self.close(false);
         }
+        self.sync_music();
+        self.demand();
     }
 
     // The island itself is a protected companion. Only its open settings
@@ -1746,6 +1829,35 @@ impl App {
                     Some(Act::Set(change)) => return self.set(|c| change(c)),
                     Some(Act::ChooseRule(show)) => self.st.pick_rule = show,
                     Some(Act::SmartDock) => return self.set_immersion(value == 1),
+                    Some(Act::RetryImmersion) => {
+                        self.retry_immersion();
+                        return;
+                    }
+                    Some(Act::RestoreTaskbar) => {
+                        self.restore_taskbar();
+                        return;
+                    }
+                    Some(Act::MusicOpenPanel) => {
+                        let anchor = self.music_anchor_rect();
+                        self.music.open_panel(&self.link, anchor);
+                        return;
+                    }
+                    Some(Act::MusicOpenFocus) => {
+                        self.music.open_focus(&self.link);
+                        return;
+                    }
+                    Some(Act::MusicOpenSettings) => {
+                        self.music.open_settings(&self.link);
+                        return;
+                    }
+                    Some(Act::MusicResetGlobalPos) => {
+                        self.set(|c| c.general.music_global_pos = None);
+                        return;
+                    }
+                    Some(Act::MusicResetDockPos) => {
+                        self.set(|c| c.general.music_dock_x = None);
+                        return;
+                    }
                     Some(Act::Autostart(on)) => self.apply_autostart(on),
                     Some(Act::Quit) => {
                         self.quit();
@@ -1788,6 +1900,44 @@ impl App {
                     }
                 }
                 self.lyrics();
+            }
+            Msg::LyricsFetched(key, lines) => {
+                if st.lyrics_key == key {
+                    st.lyrics = lines;
+                    self.dirty |= topic::MEDIA;
+                    self.sync_music();
+                }
+            }
+            Msg::CoverFetched(key, cover) => {
+                if st.lyrics_key == key && st.cover.is_none() {
+                    if let Some(p) = cover {
+                        let tint = smooth_core::color::accent(&p.rgba());
+                        st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
+                        self.dirty |= topic::MEDIA;
+                        self.sync_music();
+                    }
+                }
+            }
+            Msg::UsageHistory(providers) => {
+                st.ai_providers = providers;
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Msg::PricingRefreshed(res) => {
+                match res {
+                    Ok(cat) => {
+                        st.pricing_status = format!("已更新在线价格表（共 {} 个模型）", cat.len());
+                        st.pricing = cat;
+                    }
+                    Err(err) => {
+                        st.pricing_status = err;
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::ProcNet(net_state, rates) => {
+                st.proc_net_state = net_state;
+                st.proc_net = rates;
+                self.dirty |= topic::STATS;
             }
             Msg::Levels(v) => {
                 let playing = st.track.as_ref().is_some_and(|t| t.playing);
@@ -1894,6 +2044,15 @@ impl App {
             }
             Msg::Windows(wins::Change::Taskbar) => self.after(Tick::Display, 400),
             Msg::DeckSetting(pid, line) => self.deck_setting(pid, &line),
+            Msg::MusicEvent(pid, line) => {
+                if self.music.owns(pid) {
+                    match line.as_str() {
+                        "locked 1" => self.set(|c| c.general.music_global_locked = true),
+                        "locked 0" => self.set(|c| c.general.music_global_locked = false),
+                        _ => {}
+                    }
+                }
+            }
             Msg::LocalQuota(reading) => {
                 if st.cfg.general.show_quota && st.local_quota != reading {
                     st.local_quota = reading;
@@ -2274,6 +2433,30 @@ impl App {
         }
     }
 
+    pub fn retry_immersion(&mut self) {
+        if !self.st.installed {
+            return;
+        }
+        if !self.immersion.engaged() {
+            let _ = self.immersion.recover_if_needed(true);
+        }
+        self.request_immersion(true);
+        self.classic.update_settings(&self.st);
+    }
+
+    pub fn restore_taskbar(&mut self) {
+        if !self.st.installed {
+            return;
+        }
+        if self.immersion.engaged() {
+            self.set_immersion(false);
+        } else {
+            let _ = self.immersion.recover_if_needed(true);
+            self.dirty |= topic::VIEW;
+            self.classic.update_settings(&self.st);
+        }
+    }
+
     fn request_immersion(&mut self, requested: bool) {
         self.immersion.reset_retries();
         self.st.smart_requested = requested;
@@ -2340,6 +2523,7 @@ impl App {
                 self.immersion.note(if now { "active" } else { "paused" });
             }
             self.dirty |= topic::ALL;
+            self.classic.update_settings(&self.st);
             self.after(Tick::Display, 60);
             self.look_around();
         }
@@ -2821,6 +3005,7 @@ impl App {
             let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
             self.classic.immersion(self.st.smart_dock, full, self.reached.contains(&id));
         }
+        self.sync_music();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
@@ -2993,6 +3178,10 @@ impl App {
                 self.st.classic_open = self.classic.poll();
                 return;
             }
+        }
+        if what == What::IslandHub {
+            jobs::reload_usage_history(&self.link);
+            self.sync_proc_net();
         }
         if matches!(what, What::Widget(Island::Status | Island::Network)) && !self.quick_fixture() {
             self.dock_status.refresh();
@@ -3590,6 +3779,10 @@ impl App {
                     self.let_go();
                 }
                 self.st.tray = v;
+                if !self.quick_fixture() && self.st.seed_honor_default_pin() {
+                    self.unsaved.config = true;
+                    self.after(Tick::Save, 400);
+                }
                 self.st.refresh_messages();
                 self.tray_pictures();
                 self.dirty |= topic::TRAY | topic::APPS;
@@ -3781,6 +3974,21 @@ impl App {
         let switch = was.general.show_quota != now.general.show_quota || was.general.fusion != now.general.fusion || was.general.classic_island != now.general.classic_island;
         if switch || was.general.island_gap != now.general.island_gap {
             self.classic.preferences(&now.general);
+        }
+        if was.general.music_enabled != now.general.music_enabled
+            || was.general.music_global_lyrics != now.general.music_global_lyrics
+            || was.general.music_global_locked != now.general.music_global_locked
+            || was.general.music_global_fullscreen != now.general.music_global_fullscreen
+            || was.general.music_global_hover_fade != now.general.music_global_hover_fade
+            || was.general.music_dock_x != now.general.music_dock_x
+            || was.general.music_global_pos != now.general.music_global_pos
+            || was.general.launcher_at_edge != now.general.launcher_at_edge
+            || was.general.fusion != now.general.fusion
+            || was.bar.distance != now.bar.distance
+            || was.look.corners != now.look.corners
+            || was.look.theme != now.look.theme
+        {
+            self.sync_music();
         }
         if switch {
             self.st.local_quota = Default::default();
@@ -3981,6 +4189,149 @@ impl App {
         self.writer.finish();
     }
 
+    pub(crate) fn sync_proc_net(&mut self) {
+        let want = self.panel() == Some(&What::IslandHub)
+            && self.st.island_tab == IslandTab::Processes
+            && self.st.monitor_sort == MonitorSort::Network
+            && self.st.cfg.general.island_proc_net;
+        if want {
+            if !self.waiting(Tick::ProcNet) {
+                self.after(Tick::ProcNet, 0);
+            }
+        } else {
+            self.cancel(Tick::ProcNet);
+            let _ = self.to.proc_net.send(Some(false));
+        }
+    }
+
+    pub(crate) fn sync_music(&mut self) {
+        if !self.st.installed || self.quick_fixture() || self.immersion.fixture {
+            return;
+        }
+        if self.st.cfg.general.music_enabled && !self.media_started && !self.run.hands_off {
+            self.to.media = media::start(self.link.post(Msg::Track), self.link.post(Msg::Players));
+            self.media_started = true;
+        }
+        self.drain_music_actions();
+        let Some(primary) = self.screens.iter().find(|s| s.m.primary) else { return };
+        let id = primary.m.id;
+        let dock_vis = primary.side == Side::Here && self.st.cfg.general.fusion != smooth_core::config::FusionLayout::Top;
+        let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
+        let maximized = self.st.smart_dock && self.reached.contains(&id);
+        let launcher = primary.resting_island(&self.st, Island::Launcher);
+        let apps = primary.resting_island(&self.st, Island::Apps);
+        let status = primary.resting_island(&self.st, Island::Status);
+        let (slot_left, slot_right) = if !self.st.cfg.general.launcher_at_edge {
+            (8.0, launcher.map(|r| (r.x - 8.0).max(8.0)).unwrap_or(0.0))
+        } else {
+            let left = launcher.map(|r| r.right() + 8.0).unwrap_or(8.0);
+            let right = apps.or(status).map(|r| (r.x - 8.0).max(left)).unwrap_or(left);
+            (left, right)
+        };
+        let bottom = primary.ctx.h - self.st.cfg.bar.distance;
+        let mon = (primary.m.x, primary.m.y, primary.m.w, primary.m.h);
+        self.music_overlay.update(&self.gfx, &self.st, mon, primary.scale, slot_left, slot_right, bottom, dock_vis, maximized, full);
+        self.music.sync(&self.st.cfg.general, &self.link, "");
+
+        let settling = self.music_overlay.is_animating();
+        let animating = self.st.cfg.general.music_enabled && self.st.track.as_ref().is_some_and(|t| t.playing) && self.music_overlay.any_visible();
+        if settling {
+            self.after(Tick::MusicOverlay, 16);
+        } else if animating {
+            if !self.waiting(Tick::MusicOverlay) {
+                self.after(Tick::MusicOverlay, 33);
+            }
+        } else {
+            self.cancel(Tick::MusicOverlay);
+        }
+    }
+
+    fn drain_music_actions(&mut self) {
+        use crate::music_overlay::MusicAction;
+        for act in crate::music_overlay::drain_actions() {
+            match act {
+                MusicAction::TogglePlay => {
+                    let _ = self.to.media.send(media::Cmd::Toggle);
+                }
+                MusicAction::Prev => {
+                    let _ = self.to.media.send(media::Cmd::Prev);
+                }
+                MusicAction::Next => {
+                    let _ = self.to.media.send(media::Cmd::Next);
+                }
+                MusicAction::VolumeStep(delta) => {
+                    let cur = self.st.dock_sound.map(|(v, _)| v).unwrap_or((self.st.sound.volume * 100.0).round() as u8);
+                    let next = (cur as i32 + delta * 4).clamp(0, 100) as u8;
+                    if self.quick_fixture() {
+                        self.st.dock_sound = Some((next, next == 0));
+                        self.dirty |= topic::SOUND;
+                    } else {
+                        self.dock_status.volume(next);
+                        self.st.dock_sound = Some((next, next == 0));
+                        self.dirty |= topic::SOUND;
+                    }
+                }
+                MusicAction::OpenPanel => {
+                    let anchor = self.music_anchor_rect();
+                    self.music.open_panel(&self.link, anchor);
+                }
+                MusicAction::OpenFocus => {
+                    self.music.open_focus(&self.link);
+                }
+                MusicAction::OpenSettings => {
+                    self.music.open_settings(&self.link);
+                }
+                MusicAction::ResetDockPos => {
+                    self.set(|c| c.general.music_dock_x = None);
+                }
+                MusicAction::ResetGlobalPos => {
+                    self.set(|c| c.general.music_global_pos = None);
+                }
+                MusicAction::SetGlobalLocked(locked) => {
+                    self.set(|c| c.general.music_global_locked = locked);
+                }
+                MusicAction::SaveDockX(ratio) => {
+                    self.set(|c| c.general.music_dock_x = Some(ratio));
+                }
+                MusicAction::SaveGlobalPos(pos) => {
+                    self.set(|c| c.general.music_global_pos = pos);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn music_anchor_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if let Some(rc) = self.music_overlay.dock_physical_rect() {
+            return Some(rc);
+        }
+        let primary = self.screens.iter().find(|s| s.m.primary)?;
+        let launcher = primary.resting_island(&self.st, Island::Launcher);
+        let apps = primary.resting_island(&self.st, Island::Apps);
+        let status = primary.resting_island(&self.st, Island::Status);
+        let (slot_left, slot_right) = if !self.st.cfg.general.launcher_at_edge {
+            (8.0, launcher.map(|r| (r.x - 8.0).max(8.0)).unwrap_or(272.0))
+        } else {
+            let left = launcher.map(|r| r.right() + 8.0).unwrap_or(8.0);
+            let right = apps.or(status).map(|r| (r.x - 8.0).max(left)).unwrap_or(left + 264.0);
+            (left, right)
+        };
+        let scale = primary.scale;
+        let mon_w_dip = primary.m.w as f32 / scale;
+        let w_dip = 264.0_f32.min((slot_right - slot_left).max(40.0));
+        let h_dip = 40.0_f32;
+        let left_dip = match self.st.cfg.general.music_dock_x {
+            Some(ratio) => (ratio * mon_w_dip - 264.0 * 0.5).clamp(8.0, (mon_w_dip - w_dip - 8.0).max(8.0)),
+            None => slot_left,
+        };
+        let bottom_dip = primary.ctx.h - self.st.cfg.bar.distance;
+        Some((
+            primary.m.x + (left_dip * scale).round() as i32,
+            primary.m.y + ((bottom_dip - h_dip) * scale).round() as i32,
+            (w_dip * scale).round().max(1.0) as i32,
+            (h_dip * scale).round().max(1.0) as i32,
+        ))
+    }
+
     pub fn quit(&mut self) {
         self.quit = true;
     }
@@ -3989,7 +4340,10 @@ impl App {
         if self.st.installed {
             self.immersion.note("stopped");
         }
+        let _ = self.to.proc_net.send(None);
+        self.music_overlay.hide_all();
         self.classic.end();
+        self.music.end();
         self.end_peek();
         // From now on nobody is told that this copy is running, so another one can take its place.
         tray::stop_accessible();

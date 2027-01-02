@@ -80,19 +80,69 @@ struct TrayEntry {
     app: Option<String>,
 }
 
-pub(super) fn status_icon(ui: &mut Ui, i: usize, r: Rect) {
+pub(crate) const TRAY_DRAG_SIZE: f32 = 44.0;
+
+pub(crate) fn tray_drag_icon(ui: &Ui, i: usize) {
+    use smooth_core::color::{rgb, Color};
+    let Some(item) = ui.st.tray.get(i) else { return };
+    let name = friendly_name(&tray_label(ui.st, i));
+    let card = ui.p.area().center(34.0, 34.0);
+    if ui.c.edge.is_none() {
+        let shadow = if ui.c.dark { 0.30 } else { 0.14 };
+        for step in (0..4).rev() {
+            let spread = step as f32 * 0.65;
+            let shade = rgb(0x02091b).alpha(shadow * (4 - step) as f32 / 10.0);
+            ui.p.fill(card.inset(-spread, -spread).offset(0.0, 2.0), 10.0 + spread, shade);
+        }
+    }
+    let fill = if ui.c.dark { ui.c.raised } else { ui.c.card };
+    ui.plate(card, 10.0, fill);
+    ui.p.stroke(card, 10.0, 1.0, if ui.c.edge.is_some() { ui.c.accent } else { ui.c.accent.alpha(0.55) });
+    let icon = card.center(20.0, 20.0);
+    let fallback = ui.st.tray_matched_app(i).and_then(|id| ui.st.app_icon(&id));
+    if let Some(image) = ui.st.icons.borrow().get(&format!("tray:{i}")).and_then(|o| o.clone()).or(fallback) {
+        ui.p.image_fit(&image, icon, 1.0);
+    } else {
+        let _ = item;
+        letter(ui.p, &ui.c, &name, icon);
+    }
+    if ui.st.tray_alert(i) {
+        tray_dot(ui, icon.right(), icon.y + 1.0);
+    }
+    let _ = Color::WHITE;
+}
+
+pub(super) fn status_icon(ui: &mut Ui, i: usize, r: Rect, kind: super::bar::StatusPinKind) {
+    use super::bar::StatusPinKind;
     let name = friendly_name(&tray_label(ui.st, i));
     let icon = r.center(20., 20.);
     let item = &ui.st.tray[i];
     let key = item.pin_key.clone();
-    if let Some(Some(image)) = ui.st.icons.borrow().get(&format!("tray:{i}")) {
-        ui.p.image_fit(image, icon, 1.);
-    } else {
-        letter(ui.p, &ui.c, &name, icon);
+    match kind {
+        StatusPinKind::Preview => {
+            let q = r.inset(1.5, 3.5);
+            ui.chosen(q, 9.5, 0.24);
+            ui.p.stroke(q, 9.5, 1.35, ui.c.accent.alpha(0.82));
+        }
+        StatusPinKind::Leaving => {
+            let q = r.inset(1.5, 3.5);
+            ui.p.fill(q, 9.5, ui.c.track);
+            ui.p.stroke(q, 9.5, 1.0, ui.c.faint.alpha(0.45));
+        }
+        StatusPinKind::Normal => {}
     }
-    if ui.st.tray_alert(i) {
-        tray_dot(ui, icon.right(), icon.y + 1.);
-    }
+    let alpha = match kind {
+        StatusPinKind::Normal => 1.0,
+        StatusPinKind::Preview => 0.88,
+        StatusPinKind::Leaving => 0.28,
+    };
+    let fallback = ui.st.tray_matched_app(i).and_then(|id| ui.st.app_icon(&id));
+    let draw = match ui.st.icons.borrow().get(&format!("tray:{i}")).and_then(|o| o.clone()).or(fallback) {
+        Some(image) => Drawn::Icon(image, alpha),
+        None => Drawn::Letter(name.clone()),
+    };
+    let badge = (ui.st.tray_alert(i) && kind != StatusPinKind::Leaving).then(|| Badge::Number(String::new()));
+    ui.out.sprites.push(Sprite { key: format!("tray_pin:{}", crate::state::tray_order_key(&key)), r: icon, draw, badge, magnify: false });
     let (left, right, _) = tray_actions(&TrayEntry { index: i, app: ui.st.tray_app(i) }, &name, ui.st.tray_alert(i));
     let s = ui.spot(r.inset(0., 3.), &name, 10., left);
     s.alt = right;
@@ -146,7 +196,34 @@ pub(super) fn tray_dot(ui: &Ui, x: f32, y: f32) {
 pub fn tray_panel(ui: &mut Ui) {
     let a = ui.p.area().inset(TRAY_PAD, TRAY_PAD);
     let n = entries(ui.st, ui.ctx).len();
+    let unpin_drop = ui.st.tray_drag.as_ref().is_some_and(|d| d.pinned && d.to == smooth_core::config::TrayDrop::Out);
+    if unpin_drop {
+        let frame = ui.p.area().inset(3.0, 3.0);
+        ui.chosen(frame, 15.0, 0.08);
+        ui.p.stroke(frame, 15.0, 1.6, ui.c.accent.alpha(0.85));
+    }
     if n == 0 && storage_height(ui.st) == 0. {
+        if unpin_drop {
+            if let Some(d) = &ui.st.tray_drag {
+                let drag_key = crate::state::tray_order_key(&d.key);
+                let idx = ui
+                    .st
+                    .tray
+                    .iter()
+                    .position(|t| t.available() && t.pin_key == d.key)
+                    .or_else(|| ui.st.tray.iter().position(|t| t.available() && crate::state::tray_order_key(&t.pin_key) == drag_key));
+                if let Some(i) = idx {
+                    let icon = rect(a.cx() - 12.0, a.cy() - 20.0, 24.0, 24.0);
+                    if let Some(Some(image)) = ui.st.icons.borrow().get(&format!("tray:{i}")) {
+                        ui.p.image_fit(image, icon, 0.9);
+                    } else {
+                        letter(ui.p, &ui.c, &friendly_name(&tray_label(ui.st, i)), icon);
+                    }
+                    ui.center("松开以收到托盘", rect(a.x, a.cy() + 8.0, a.w, 18.0), 12.0, 500, ui.c.text);
+                    return;
+                }
+            }
+        }
         ui.center("暂无托盘应用", a, 13.0, 400, ui.c.dim);
     } else {
         ui.out.body = Some((a, tray_height(n, a.w) + storage_height(ui.st)));
@@ -161,6 +238,9 @@ fn friendly_name(raw: &str) -> String {
         "magpie" => "Magpie".into(),
         "clash-verge" => "Clash Verge".into(),
         "wpscloudsvr" => "WPS 云服务".into(),
+        "pcmanagertray" | "pcmanager" => "荣耀电脑管家".into(),
+        "hnofficecentertray" | "hnofficecenter" => "荣耀超级工作台".into(),
+        "controlcentertrayui" => "荣耀控制中心".into(),
         _ => title,
     }
 }
@@ -176,9 +256,23 @@ pub fn tray_body(ui: &mut Ui) {
     let mut a = ui.p.area();
     let icons = entries(ui.st, ui.ctx);
     let cols = cols_for(icons.len(), a.w);
+    let (from_pos, among_pos) = match &ui.st.tray_drag {
+        Some(drag) if !drag.pinned => {
+            let from = icons.iter().position(|e| ui.st.tray[e.index].pin_key == drag.key);
+            let among = match &drag.to {
+                smooth_core::config::TrayDrop::Among(target) => icons.iter().position(|e| ui.st.tray[e.index].pin_key == *target),
+                _ => None,
+            };
+            (from, among)
+        }
+        _ => (None, None),
+    };
+    let mut pos = 0;
     for row in icons.chunks(cols) {
         let cells = a.cut_top(TRAY_PITCH);
         for (entry, r) in row.iter().zip(cells.columns(cols, 0.0)) {
+            let cur = pos;
+            pos += 1;
             let i = entry.index;
             let hit = r.inset(2.0, 2.0);
             let icon = hit.center(24.0, 24.0);
@@ -188,20 +282,33 @@ pub fn tray_body(ui: &mut Ui) {
             let title = entry.app.as_ref().and_then(|id| ui.st.app(id)).map(|a| a.name.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(&item.tip);
             let name = friendly_name(title);
             if ui.p.sees(hit) {
-                if let Some(drag) = &ui.st.tray_drag {
-                    if matches!(&drag.to, smooth_core::config::TrayDrop::Among(to) if to == &key) {
-                        ui.chosen(hit, 11.0, 0.23);
-                    } else if drag.key == key {
+                let (paint_entry, alpha, show_alert) = if Some(cur) == among_pos && from_pos.is_some_and(|fp| fp != cur) {
+                    ui.chosen(hit, 11.0, 0.24);
+                    ui.p.stroke(hit.inset(0.5, 0.5), 10.5, 1.35, ui.c.accent.alpha(0.82));
+                    (&icons[from_pos.unwrap()], 0.88, true)
+                } else if Some(cur) == from_pos {
+                    if let Some(ap) = among_pos.filter(|&ap| ap != cur) {
+                        (&icons[ap], 1.0, true)
+                    } else {
                         ui.p.fill(hit, 11.0, ui.c.track);
+                        ui.p.stroke(hit.inset(0.5, 0.5), 10.5, 1.0, ui.c.faint.alpha(0.45));
+                        (entry, 0.26, false)
                     }
-                }
-                // Snapshot bitmaps are not filesystem paths.
-                if let Some(Some(image)) = ui.st.icons.borrow().get(&format!("tray:{i}")) {
-                    ui.p.image_fit(image, icon, 1.0);
                 } else {
-                    letter(ui.p, &ui.c, &name, icon);
+                    (entry, 1.0, true)
+                };
+                let pi = paint_entry.index;
+                let pitem = &ui.st.tray[pi];
+                let ptitle = paint_entry.app.as_ref().and_then(|id| ui.st.app(id)).map(|a| a.name.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(&pitem.tip);
+                let pname = friendly_name(ptitle);
+                // Snapshot bitmaps are not filesystem paths.
+                let fallback = ui.st.tray_matched_app(pi).and_then(|id| ui.st.app_icon(&id));
+                if let Some(image) = ui.st.icons.borrow().get(&format!("tray:{pi}")).and_then(|o| o.clone()).or(fallback) {
+                    ui.p.image_fit(&image, icon, alpha);
+                } else {
+                    letter(ui.p, &ui.c, &pname, icon);
                 }
-                if alert {
+                if show_alert && ui.st.tray_alert(pi) {
                     tray_dot(ui, icon.right(), icon.y + 1.0);
                 }
             }
@@ -1616,6 +1723,29 @@ mod tests {
         assert!(matches!(&spot.act, Act::Url(path) if path == &smooth_platform::util::system("DisplaySwitch.exe")));
         assert!(matches!(&spot.alt, Act::Url(url) if url == "ms-settings:display"));
     }
+    #[test]
+    fn luma_tray_body_keeps_resting_hit_targets_during_live_swap_preview() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        let icon = |key: &str| {
+            let mut i = smooth_platform::tray::Icon::default();
+            i.pin_key = key.to_owned();
+            i.tip = key.to_owned();
+            i.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+            i
+        };
+        st.tray = vec![icon("a"), icon("b"), icon("c")];
+        st.tray_drag = Some(TrayDrag {
+            key: "a".into(),
+            pinned: false,
+            to: smooth_core::config::TrayDrop::Among("c".into()),
+        });
+        let ctx = screen(1080.0);
+        let out = Easel::new().draw(&st, ctx, (TRAY_PITCH * 3.0, TRAY_PITCH), tray_body);
+        let keys: Vec<_> = out.spots.iter().filter_map(|s| s.drag.as_deref()).collect();
+        assert_eq!(keys, vec!["a", "b", "c"]);
+    }
+
     #[test]
     fn every_tile_that_was_chosen_is_there_and_answers() {
         use crate::ui::tests::{screen, state, Easel};

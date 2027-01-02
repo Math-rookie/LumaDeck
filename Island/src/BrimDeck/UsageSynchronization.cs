@@ -62,7 +62,6 @@ public partial class MainWindow
     private void AIUsage_Click(object sender, RoutedEventArgs e)
     {
         if (CurrentPage != BrimDeck.Core.DeckPage.Usage) SelectPage(BrimDeck.Core.DeckPage.Usage);
-        else if (_app.UsageEnabled && !_details && Settings.StatisticsProviders.Count > 0) OpenAllUsage(1, chart: false);
     }
 
     private async void Sync_Click(object sender, RoutedEventArgs e)

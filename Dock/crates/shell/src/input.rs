@@ -157,7 +157,7 @@ const ISLAND_DRAG: f32 = 9.0;
 const LEVEL: Duration = Duration::from_millis(1500);
 
 impl App {
-    fn index(&self, win: isize) -> Option<usize> {
+    pub(crate) fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
     }
 
@@ -262,8 +262,12 @@ impl App {
                     }
                     self.feel(n, slot, place, None);
                     self.point(n, None);
+                    let icon_idx = self.st.tray.iter().position(|i| i.available() && i.pin_key == key);
                     self.st.tray_drag = Some(TrayDrag { key, pinned, to: TrayDrop::Keep });
                     self.grab = Grab::Tray(h);
+                    if let Some(idx) = icon_idx {
+                        self.screens[n].start_tray_drag(&self.st, self.motion, idx, x, y);
+                    }
                     self.dirty |= topic::TRAY;
                     self.drag_tray(n, x, y);
                 }
@@ -344,36 +348,54 @@ impl App {
             || matches!(self.grab, Grab::Press { slot: Slot::Pop, place: Place::Body(_), drag: Some(_), .. }) && self.panel() == Some(&What::Widget(Island::Tray))
     }
 
-    // Hit test the current body, including clipping and the scroll offset.
-    // No live reordering: moving the source underneath the pointer would
-    // overwrite the intended target on the next move or button release.
+    // Hit test resting geometry so moving previews never overwrite the intended drop target.
     fn drag_tray(&mut self, n: usize, x: f32, y: f32) {
+        self.screens[n].move_tray_drag(x, y);
+        let Some((d_key, d_pinned, was_pin, old_to)) = self.st.tray_drag.as_ref().map(|d| (d.key.clone(), d.pinned, matches!(d.to, TrayDrop::Pin(_)), d.to.clone())) else {
+            return;
+        };
         let screen = &self.screens[n];
         let hit = screen.hit(&self.st, x, y);
         let popup = self.panel() == Some(&What::Widget(Island::Tray));
-        if let Some(d) = self.st.tray_drag.as_mut() {
-            let to = match hit {
-                Some((Slot::Pop, _)) if popup && d.pinned => TrayDrop::Out,
-                Some((Slot::Pop, Some(place @ Place::Body(_)))) if popup => {
-                    screen.spot(Slot::Pop, place).and_then(|(s, _)| s.drag.clone()).filter(|k| !k.is_empty() && k != &d.key).map_or(TrayDrop::Keep, TrayDrop::Among)
-                }
-                Some((slot @ Slot::Bar(Island::Status), p)) => {
-                    let spot = p.and_then(|p| screen.spot(slot, p)).map(|s| s.0);
-                    let before = spot.and_then(|s| s.drag.clone());
-                    if before.as_ref() == Some(&d.key) {
-                        TrayDrop::Keep
-                    } else if d.pinned && spot.is_some_and(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Tray)))) {
-                        TrayDrop::Out
-                    } else {
-                        TrayDrop::Pin(before)
-                    }
-                }
-                _ => TrayDrop::Keep,
-            };
-            if d.to != to {
-                d.to = to;
-                self.dirty |= topic::TRAY;
+        let to = match hit {
+            Some((Slot::Pop, _)) if popup && d_pinned => TrayDrop::Out,
+            Some((Slot::Pop, Some(place @ Place::Body(_)))) if popup => {
+                screen.spot(Slot::Pop, place).and_then(|(s, _)| s.drag.clone()).filter(|k| !k.is_empty() && k != &d_key).map_or(TrayDrop::Keep, TrayDrop::Among)
             }
+            Some((slot @ Slot::Bar(Island::Status), p)) => {
+                let sr = screen.surface(slot).map(|s| s.rect);
+                let spot = p.and_then(|p| screen.spot(slot, p)).map(|s| s.0);
+                if d_pinned
+                    && (spot.is_some_and(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Tray))))
+                        || sr.is_some_and(|r| crate::views::bar::status_over_chevron(r, x, self.st.rtl)))
+                {
+                    TrayDrop::Out
+                } else if let Some(sr) = sr {
+                    let limit = crate::views::bar::status_pin_limit(&self.st, screen.ctx);
+                    let drag_key = tray_order_key(&d_key);
+                    let others: Vec<String> = crate::views::bar::status_pins(&self.st, screen.ctx)
+                        .into_iter()
+                        .filter(|&i| tray_order_key(&self.st.tray[i].pin_key) != drag_key)
+                        .map(|i| self.st.tray[i].pin_key.clone())
+                        .collect();
+                    if !d_pinned && others.len() >= limit {
+                        TrayDrop::Keep
+                    } else {
+                        let expanding = !d_pinned && !was_pin;
+                        let slot_idx = crate::views::bar::status_drop_slot(sr, x, others.len() + 1, expanding, self.st.rtl);
+                        TrayDrop::Pin(others.get(slot_idx).cloned())
+                    }
+                } else {
+                    TrayDrop::Keep
+                }
+            }
+            _ => TrayDrop::Keep,
+        };
+        if old_to != to {
+            if let Some(d) = self.st.tray_drag.as_mut() {
+                d.to = to;
+            }
+            self.dirty |= topic::TRAY;
         }
     }
 
@@ -484,6 +506,17 @@ impl App {
             }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
+        let over_strip = self.st.cfg.general.classic_island
+            && matches!(self.st.cfg.general.fusion, smooth_core::config::FusionLayout::Split | smooth_core::config::FusionLayout::Top)
+            && matches!(hit, Some((_, Slot::Bar(Island::Pill), _)));
+        if over_strip && self.panel() != Some(&What::IslandHub) {
+            let delay = self.st.cfg.general.island_hover_delay_ms.clamp(20, 600) as u64;
+            if !self.waiting(Tick::IslandHover) {
+                self.after(Tick::IslandHover, delay);
+            }
+        } else if !over_strip {
+            self.cancel(Tick::IslandHover);
+        }
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
         if matches!(self.panel(), Some(What::Windows(_))) {
             // The corner button and its card share one hover target.
@@ -756,7 +789,7 @@ impl App {
     /// The glass gives way a little under the finger.
     fn squeeze(&mut self, n: usize, slot: Slot, down: bool) {
         let on = if down { self.motion.feedback() } else { self.motion.bounce() };
-        let island = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(i)) if *i != Island::Apps);
+        let island = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(i)) if !matches!(i, Island::Apps | Island::Status));
         // Letting go always counts, whatever the island has become since.
         if !down || island && !self.motion.reduced {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.glass.press(down, on));
@@ -837,14 +870,21 @@ impl App {
                 }
             }
             Grab::Tray(win) => {
+                for s in &mut self.screens {
+                    s.end_tray_drag();
+                }
                 self.dirty |= topic::TRAY;
                 if let Some(d) = self.st.tray_drag.take().filter(|d| win == h && button == Button::Left && (d.pinned || self.panel() == Some(&What::Widget(Island::Tray)))) {
                     if !self.st.tray.iter().any(|i| i.available() && i.pin_key == d.key) {
                         return;
                     }
                     if matches!(d.to, TrayDrop::Pin(_) | TrayDrop::Out) {
-                        self.set(|cfg| d.local_pin(&mut cfg.bar));
-                        self.dirty |= topic::VIEW;
+                        let mut preview_bar = self.st.cfg.bar.clone();
+                        d.local_pin(&mut preview_bar);
+                        if preview_bar.tray_pins != self.st.cfg.bar.tray_pins {
+                            self.set(|cfg| d.local_pin(&mut cfg.bar));
+                            self.dirty |= topic::VIEW;
+                        }
                     } else if let TrayDrop::Among(target) = d.to {
                         if let Some(order) = self.st.swapped_tray_order(&d.key, &target) {
                             self.set(|cfg| cfg.bar.tray_order = order);
@@ -890,6 +930,9 @@ impl App {
                 }
             }
             Grab::Tray(_) => {
+                for s in &mut self.screens {
+                    s.end_tray_drag();
+                }
                 self.st.tray_drag = None;
                 self.dirty |= topic::TRAY;
             }

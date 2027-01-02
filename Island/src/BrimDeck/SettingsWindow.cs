@@ -32,19 +32,19 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
     internal const int MonitorSettingsPage = 2;
     internal const int UsageSettingsPage = 4;
     internal const int PricingSettingsPage = 5;
-    internal const int AiReminderPage = 12;
+    internal const int AiReminderPage = 13;
     internal const int GeneralPage = 6;
     internal const int IslandPage = 0;
     private const int SizePage = 1, InteractionSettingsPage = 3;
     private static int NavPage(int page) => page is SizePage or InteractionSettingsPage ? IslandPage : page;
     private static string PageTitle(int page) => NavPage(page) switch
     {
-        IslandPage => "顶部灵动岛", 7 => "外观", 8 => "Dock 栏", 10 => "日历与计时", _ => _pages[page]
+        IslandPage => "顶部灵动岛", 7 => "外观", 8 => "Dock 栏", 10 => "日历与计时", 12 => "音乐与歌词", _ => _pages[page]
     };
     private static readonly string[] _pages =
         ["灵动岛外观", "面板尺寸", "系统监控", "展开与收起", "AI 用量", "模型价格",
-         "常规", "Dock 外观", "底部 Dock", "应用与窗口", "日历与专注", "启动台", "AI 消息提醒"];
-    private static readonly int[] PageOrder = [GeneralPage, 7, 8, IslandPage, 9, 11, MonitorSettingsPage, UsageSettingsPage, AiReminderPage, PricingSettingsPage, 10];
+         "常规", "Dock 外观", "底部 Dock", "应用与窗口", "日历与专注", "启动台", "音乐与歌词", "AI 消息提醒"];
+    private static readonly int[] PageOrder = [GeneralPage, 7, 8, 12, IslandPage, 9, 11, MonitorSettingsPage, UsageSettingsPage, AiReminderPage, PricingSettingsPage, 10];
     private readonly (Button Button, Path Icon, TextBlock Label)[] _navigationItems = new (Button, Path, TextBlock)[_pages.Length];
     private int _page;
     public FrameworkElement RootVisual { get; private set; } = null!;
@@ -596,6 +596,7 @@ public sealed partial class SettingsWindow : Window, IKeepsAppFonts
         9 => "M 1,2 H 11 V 10 H 1 Z M 5,10 V 14 H 15 V 6 H 11",
         10 => "M 2,3 H 14 V 14 H 2 Z M 2,6 H 14 M 5,1 V 4 M 11,1 V 4 M 6,10 H 10",
         11 => "M 2,2 H 6 V 6 H 2 Z M 10,2 H 14 V 6 H 10 Z M 2,10 H 6 V 14 H 2 Z M 10,10 H 14 V 14 H 10 Z",
+        12 => "M 6,12 V 3 L 13,2 V 11 M 6,12 A 2,2 0 1 1 2,12 A 2,2 0 1 1 6,12 M 13,11 A 2,2 0 1 1 9,11 A 2,2 0 1 1 13,11",
         0 => "M 5,4 H 11 A 4,4 0 0 1 11,12 H 5 A 4,4 0 0 1 5,4 Z M 5,8 H 6",
         1 => "M 1,6 V 1 H 6 M 10,1 H 15 V 6 M 15,10 V 15 H 10 M 6,15 H 1 V 10 M 5,8 H 11",
         2 => "M 1,9 H 4 L 6,4 L 9,13 L 11,7 L 12,9 H 15",

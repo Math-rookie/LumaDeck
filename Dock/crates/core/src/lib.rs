@@ -1,5 +1,6 @@
 //! Everything the shell decides without asking Windows. All of it is unit-tested.
 pub mod agents;
+pub mod ai_history;
 pub mod applist;
 pub mod banner;
 pub mod blink;
@@ -28,6 +29,7 @@ pub mod layout;
 pub mod looks;
 pub mod lyrics;
 pub mod night;
+pub mod pricing;
 pub mod qr;
 pub mod quickadd;
 pub mod release;

@@ -691,6 +691,10 @@ pub fn cancel_ime(h: isize) {
     }
 }
 
+/// Whether any instance is running on this desktop, regardless of edition or data folder.
+pub fn there_any() -> bool {
+    unsafe { FindWindowW(HOST, None).is_ok() }
+}
 /// Whether an instance is running and has come far enough to be spoken to.
 pub fn there() -> bool {
     unsafe { FindWindowW(HOST, &home()).is_ok() }
@@ -698,7 +702,7 @@ pub fn there() -> bool {
 /// Send a request to the instance that is already running.
 pub fn call(c: Call) -> Option<u32> {
     unsafe {
-        let h = FindWindowW(HOST, &home()).ok()?;
+        let h = FindWindowW(HOST, &home()).or_else(|e| if c == Call::Show { FindWindowW(HOST, None) } else { Err(e) }).ok()?;
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);

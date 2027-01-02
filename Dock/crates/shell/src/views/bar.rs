@@ -5,7 +5,7 @@ use smooth_compose::painter::Shared;
 use smooth_core::agents::Phase;
 use smooth_core::bluetooth::DeviceKind;
 use smooth_core::color::{rgb, Color, Palette};
-use smooth_core::config::{Ai, Bar, Count, Desks, Detail, DiskShows, Edge, FusionLayout, GpuShows, Island, Marks, Meters, Several, Showing, Status, Symbol};
+use smooth_core::config::{Ai, Bar, Count, Desks, Detail, DiskShows, Edge, FusionLayout, GpuShows, Island, Marks, Meters, Several, Showing, Status, Symbol, TrayDrop};
 use smooth_core::date::{minutes, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{comma, pair, plural, span, tr};
@@ -112,7 +112,15 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
+fn uses_top_line(st: &State) -> bool {
+    let g = &st.cfg.general;
+    !st.classic_open && g.classic_island && matches!(g.fusion, FusionLayout::Split | FusionLayout::Top)
+}
+
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
+    if i == Island::Pill && !st.cfg.bar.edge.upright() && uses_top_line(st) {
+        return (st.cfg.general.island_line_w.clamp(36.0, 140.0) + 28.0, 14.0);
+    }
     let mut f = Flow::new(None, sh, st, ctx, i);
     island(&mut f, st, ctx, i);
     f.size()
@@ -136,7 +144,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     if let Some(whole) = whole(st, i, ctx.monitor) {
         let a = ui.p.area();
         let s = ui.spot(a, &whole.0, super::radius(st, &What::Island(i), (a.w, a.h)), whole.1);
-        s.alt = Act::Open(What::Menu(Menu::Bar));
+        s.alt = if i == Island::Pill && uses_top_line(st) { Act::Open(What::Settings(Page::Islands)) } else { Act::Open(What::Menu(Menu::Bar)) };
         s.detail = detail(st, i, ctx.monitor);
         s.tip = match i {
             // A number alone says neither which limit it is nor whether that much is used or left.
@@ -222,10 +230,10 @@ fn detail(st: &State, i: Island, _: isize) -> String {
 }
 
 /// Islands that are one big button: what they are called and what they open.
-fn whole(_: &State, i: Island, _: isize) -> Option<(String, Act)> {
+fn whole(st: &State, i: Island, _: isize) -> Option<(String, Act)> {
     let w = |s: &'static str| Some((tr(s).to_string(), Act::Toggle(What::Widget(i))));
     match i {
-        Island::Pill => Some((DASHBOARD.into(), Act::Toggle(What::Home))),
+        Island::Pill => Some((DASHBOARD.into(), if uses_top_line(st) { Act::Toggle(What::IslandHub) } else { Act::Toggle(What::Home) })),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
         Island::Gpu => w("Graphics card"),
@@ -893,9 +901,15 @@ pub fn dock_base(_: &State, _: Ctx) -> f32 {
     2.0 * DOCK_PAD
 }
 
-const TRAY_WIDTH: f32 = 44.0;
-const STATUS_GAP: f32 = 10.0;
-const STATUS_CELL: f32 = 32.0;
+const TRAY_WIDTH: f32 = 40.0;
+const STATUS_GAP: f32 = 8.0;
+const STATUS_CELL: f32 = 28.0;
+const IME_CELL: f32 = 26.0;
+const QUICK_CELL: f32 = 26.0;
+const BATTERY_INSIDE_CELL: f32 = 38.0;
+const BATTERY_OUTSIDE_CELL: f32 = 58.0;
+const CLOCK_24_WIDTH: f32 = 58.0;
+const CLOCK_12_WIDTH: f32 = 72.0;
 
 const COMPACT_HOME: f32 = 22.0;
 /// Leave room for even the smallest attached group. The limit does not
@@ -910,7 +924,13 @@ fn dashboard_room(st: &State, ctx: Ctx) -> f32 {
     if st.cfg.general.fusion == FusionLayout::Merged {
         // Keep the overview the same size on either side of a snap. Reserve
         // the widest status readout (including a twelve-hour clock).
-        let max_status = TRAY_WIDTH + STATUS_GAP + STATUS_CELL * (5.0 + st.pinned_indices().len() as f32) + 88.0;
+        let max_status = TRAY_WIDTH
+            + STATUS_GAP
+            + STATUS_CELL * st.pinned_indices().len() as f32
+            + IME_CELL
+            + QUICK_CELL * 2.0
+            + BATTERY_OUTSIDE_CELL
+            + CLOCK_12_WIDTH;
         let status = side_limit(st, ctx).min(max_status);
         let room = ctx.w - 2.0 * crate::layout::SIDE_INSET - dock_base(st, ctx) - SLOT;
         let launcher = (room - 2.0 * status - crate::layout::GAP).min(room * 0.5);
@@ -951,24 +971,151 @@ pub(super) fn dock_network_status(st: &State, c: &Palette) -> (char, Color, Stri
     (glyph, ink, n.label())
 }
 
-pub(super) fn status_pins(st: &State, ctx: Ctx) -> Vec<usize> {
-    if st.cfg.bar.tray_pins.is_empty() {
-        return vec![];
-    }
-    let mut pins = st.pinned_indices();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusPinKind {
+    Normal,
+    Preview,
+    Leaving,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatusPin {
+    pub index: usize,
+    pub kind: StatusPinKind,
+}
+
+pub(crate) fn status_pin_limit(st: &State, ctx: Ctx) -> usize {
     // Keep the full quick group, clock and IME available first. Overflow remains in the popup.
     let shows = |s| st.cfg.status.shows(s);
     let mut left = side_limit(st, ctx) - TRAY_WIDTH - STATUS_GAP;
     if shows(Symbol::Clock) {
-        left -= if st.h24() { 76.0 } else { 88.0 };
+        left -= if st.h24() { CLOCK_24_WIDTH } else { CLOCK_12_WIDTH };
     }
-    for visible in [shows(Symbol::Sound), shows(Symbol::Network), shows(Symbol::Battery) && st.battery.is_some(), st.cfg.general.input_status && st.keyboard.layout().is_some()] {
-        if visible {
-            left -= STATUS_CELL;
-        }
+    let battery_cell = if st.cfg.status.battery_percent == smooth_core::config::Percentage::Inside {
+        BATTERY_INSIDE_CELL
+    } else {
+        QUICK_CELL
+    };
+    for width in [
+        shows(Symbol::Sound).then_some(QUICK_CELL),
+        shows(Symbol::Network).then_some(QUICK_CELL),
+        (shows(Symbol::Battery) && st.battery.is_some()).then_some(battery_cell),
+        (st.cfg.general.input_status && st.keyboard.layout().is_some()).then_some(IME_CELL),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        left -= width;
     }
-    pins.truncate((left / STATUS_CELL).floor().max(0.) as usize);
+    (left / STATUS_CELL).floor().max(0.) as usize
+}
+
+pub(crate) fn status_pins(st: &State, ctx: Ctx) -> Vec<usize> {
+    if st.cfg.bar.tray_pins.is_empty() {
+        return vec![];
+    }
+    let mut pins = st.pinned_indices();
+    pins.truncate(status_pin_limit(st, ctx));
     pins
+}
+
+pub(crate) fn preview_status_pins(st: &State, ctx: Ctx) -> Vec<StatusPin> {
+    let limit = status_pin_limit(st, ctx);
+    let committed = status_pins(st, ctx);
+    let Some(drag) = &st.tray_drag else {
+        return committed.into_iter().map(|index| StatusPin { index, kind: StatusPinKind::Normal }).collect();
+    };
+    let drag_key = crate::state::tray_order_key(&drag.key);
+    let drag_idx = st
+        .tray
+        .iter()
+        .position(|t| t.available() && t.pin_key == drag.key)
+        .or_else(|| st.tray.iter().position(|t| t.available() && crate::state::tray_order_key(&t.pin_key) == drag_key));
+    match &drag.to {
+        TrayDrop::Pin(before) => {
+            let mut out: Vec<StatusPin> = committed
+                .into_iter()
+                .filter(|&i| crate::state::tray_order_key(&st.tray[i].pin_key) != drag_key)
+                .map(|index| StatusPin { index, kind: StatusPinKind::Normal })
+                .collect();
+            if let Some(di) = drag_idx.filter(|_| out.len() < limit) {
+                let pos = before
+                    .as_deref()
+                    .and_then(|b| {
+                        let bk = crate::state::tray_order_key(b);
+                        out.iter().position(|p| crate::state::tray_order_key(&st.tray[p.index].pin_key) == bk)
+                    })
+                    .unwrap_or(out.len());
+                out.insert(pos, StatusPin { index: di, kind: StatusPinKind::Preview });
+            }
+            out
+        }
+        TrayDrop::Out | TrayDrop::Keep | TrayDrop::Among(_) => committed
+            .into_iter()
+            .map(|index| {
+                let leaving = drag.pinned && crate::state::tray_order_key(&st.tray[index].pin_key) == drag_key;
+                StatusPin { index, kind: if leaving { StatusPinKind::Leaving } else { StatusPinKind::Normal } }
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn status_over_chevron(sr: Rect, x: f32, rtl: bool) -> bool {
+    let chevron_end = (TRAY_WIDTH - STATUS_CELL) * 0.5 + STATUS_CELL;
+    if rtl {
+        x >= sr.right() - chevron_end
+    } else {
+        x < sr.x + chevron_end
+    }
+}
+
+pub(crate) fn status_drop_slot(sr: Rect, x: f32, n_slots: usize, expanding: bool, rtl: bool) -> usize {
+    if n_slots <= 1 {
+        return 0;
+    }
+    let chevron_end = (TRAY_WIDTH - STATUS_CELL) * 0.5 + STATUS_CELL;
+    let offset = if rtl {
+        let pins_right = sr.right() - chevron_end + if expanding { STATUS_CELL } else { 0.0 };
+        pins_right - x
+    } else {
+        let pins_start = sr.x + chevron_end - if expanding { STATUS_CELL } else { 0.0 };
+        x - pins_start
+    };
+    (offset / STATUS_CELL).floor().clamp(0.0, (n_slots - 1) as f32) as usize
+}
+
+fn draw_battery_inside(ui: &mut Ui, r: Rect, b: &smooth_platform::power::Battery, c: &Palette) {
+    let body_w = 27.0;
+    let body_h = 15.0;
+    let nub_w = 2.0;
+    let nub_gap = 1.5;
+    let total_w = body_w + nub_gap + nub_w;
+    let bx = r.cx() - total_w * 0.5;
+    let by = r.cy() - body_h * 0.5;
+    let body = rect(bx, by, body_w, body_h);
+    let nub = rect(bx + body_w + nub_gap, r.cy() - 2.75, nub_w, 5.5);
+    let tint = if b.percent <= 15 && !b.plugged {
+        c.bad
+    } else if b.saver {
+        c.warn
+    } else if b.charging || b.plugged {
+        c.good
+    } else {
+        c.text
+    };
+    let highlight = b.charging || b.plugged || b.percent <= 15 || b.saver;
+    let border = tint.alpha(if highlight { 0.85 } else { 0.58 });
+    let inner = body.inset(2.0, 2.0);
+    let fill_w = (inner.w * (b.percent as f32 / 100.0).clamp(0.0, 1.0)).max(if b.percent > 0 { 2.0 } else { 0.0 });
+    if fill_w > 0.0 {
+        ui.p.clip(rect(inner.x, inner.y, fill_w, inner.h));
+        ui.p.fill(inner, 2.2, tint.alpha(if c.dark { 0.38 } else { 0.28 }));
+        ui.p.unclip();
+    }
+    ui.p.stroke(body, 4.0, 1.2, border);
+    ui.p.fill(nub, 1.0, border);
+    let size = if b.percent >= 100 { 8.5 } else { 10.0 };
+    ui.center(&b.percent.to_string(), body.offset(0.0, -0.3), size, 700, c.text);
 }
 
 fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
@@ -983,34 +1130,53 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
             false
         }
     };
-    let sound = reserve(Symbol::Sound, STATUS_CELL);
-    let clock_width = if merged || st.h24() { 76.0 } else { 88.0 };
+    let bp = st.cfg.status.battery_percent;
+    let want_inside = bp == smooth_core::config::Percentage::Inside;
+    let sound = reserve(Symbol::Sound, QUICK_CELL);
+    let clock_width = if merged || st.h24() { CLOCK_24_WIDTH } else { CLOCK_12_WIDTH };
     let clock = reserve(Symbol::Clock, clock_width);
-    let network = reserve(Symbol::Network, STATUS_CELL);
-    let battery = st.battery.as_ref().filter(|_| reserve(Symbol::Battery, STATUS_CELL));
-    let keyboard = st.keyboard.layout().filter(|_| st.cfg.general.input_status && room >= STATUS_CELL);
-    let pins = status_pins(st, ctx);
+    let network = reserve(Symbol::Network, QUICK_CELL);
+    let battery_cell_min = if want_inside { BATTERY_INSIDE_CELL } else { QUICK_CELL };
+    let battery = st.battery.as_ref().filter(|_| reserve(Symbol::Battery, battery_cell_min));
+    let keyboard = st.keyboard.layout().filter(|_| st.cfg.general.input_status && room >= IME_CELL);
+    if keyboard.is_some() {
+        room -= IME_CELL;
+    }
+    let pins = preview_status_pins(st, ctx);
     room -= pins.len() as f32 * STATUS_CELL;
-    let show_percent = battery.is_some() && room >= STATUS_CELL * if keyboard.is_some() { 2.0 } else { 1.0 };
+    let want_outside = matches!(bp, smooth_core::config::Percentage::Always)
+        || (bp == smooth_core::config::Percentage::Low && battery.is_some_and(|b| b.percent <= Status::LOW));
+    let show_inside = battery.is_some() && want_inside;
+    let show_percent = battery.is_some() && want_outside && room >= BATTERY_OUTSIDE_CELL - QUICK_CELL;
 
     let margin = (TRAY_WIDTH - STATUS_CELL) * 0.5;
     f.gap(margin);
-    for i in pins {
-        f.add(STATUS_CELL, |ui, r| super::quick::status_icon(ui, i, r));
-    }
     f.add(STATUS_CELL, |ui, r| {
-        if st.tray_drag.is_some() {
-            ui.chosen(r.inset(1., 4.), 10., 0.3);
+        let btn = r.inset(4.0, 3.0);
+        if let Some(d) = st.tray_drag.as_ref().filter(|d| d.pinned) {
+            let frame = r.inset(4.0, 4.0);
+            if d.to == TrayDrop::Out {
+                ui.chosen(frame, 8.5, 0.36);
+                ui.p.stroke(frame.inset(0.5, 0.5), 8.0, 1.5, c.accent);
+            } else {
+                ui.chosen(frame, 8.5, 0.22);
+            }
         }
-        ui.p.icon(g::UP, r, 15.0, c.text);
+        ui.p.icon(g::UP, r, 12.0, c.text);
         if st.tray_attention {
-            super::quick::tray_dot(ui, r.cx() + 10.0, r.cy() - 8.0);
+            super::quick::tray_dot(ui, r.cx() + 6.5, r.cy() - 8.0);
         }
         let detail = if st.tray_attention { "有应用需要注意" } else { "查看后台应用" };
-        status_spot(ui, r, "系统托盘", Act::Toggle(What::Widget(Island::Tray)), detail.into(), format!("系统托盘 · {detail}"));
+        let s = ui.spot(btn, "系统托盘", 9.0, Act::Toggle(What::Widget(Island::Tray)));
+        s.alt = Act::Open(What::Menu(Menu::Bar));
+        s.detail = detail.into();
+        s.tip = Some(format!("系统托盘 · {detail}"));
     });
+    for pin in pins {
+        f.add(STATUS_CELL, |ui, r| super::quick::status_icon(ui, pin.index, r, pin.kind));
+    }
     if let Some(layout) = keyboard {
-        f.add(STATUS_CELL, |ui, r| {
+        f.add(IME_CELL, |ui, r| {
             let sign = st.keyboard.sign.unwrap_or(match layout.language.as_str() {
                 "en" => "英",
                 "zh" => "ZH",
@@ -1031,33 +1197,40 @@ fn dock_status(f: &mut Flow, st: &State, ctx: Ctx) {
     let start = f.x;
     let mut details = Vec::new();
     if network {
-        f.add(STATUS_CELL, |ui, r| {
+        f.add(QUICK_CELL, |ui, r| {
             let (glyph, ink, label) = dock_network_status(st, &c);
             ui.p.icon(glyph, r, 16.0, ink);
             details.push(label);
         });
     }
     if sound {
-        f.add(STATUS_CELL, |ui, r| {
+        f.add(QUICK_CELL, |ui, r| {
             let (glyph, ink, label) = match st.dock_sound {
                 Some((level, true)) => (g::MUTE, c.dim, format!("已静音 · 音量 {level}%")),
                 Some((level, false)) => (loud(level as f32 / 100.0), c.text, format!("音量 {level}%")),
                 None => (g::VOLUME[0], c.dim, "音频不可用".to_owned()),
             };
-            ui.p.icon(glyph, r, 16.0, ink);
+            // Low/medium speaker glyphs are left-weighted in their em-box; nudge 1px right for optical balance.
+            let icon_r = if matches!(st.dock_sound, Some((1..=66, false))) { r.offset(1.0, 0.0) } else { r };
+            ui.p.icon(glyph, icon_r, 16.0, ink);
             ui.out.speaker = Some(r.inset(1.0, 3.0));
             details.push(label);
         });
     }
     if let Some(b) = battery {
-        f.add(if show_percent { 64.0 } else { STATUS_CELL }, |ui, r| {
+        let cell_w = if show_percent { BATTERY_OUTSIDE_CELL } else if show_inside { BATTERY_INSIDE_CELL } else { QUICK_CELL };
+        f.add(cell_w, |ui, r| {
             let ink = battery_color(b, &c, c.text);
-            let mut row = r;
             let level = format!("{}%", b.percent);
-            let icon = if show_percent { row.cut_left(26.0) } else { r };
-            ui.p.icon(battery_glyph(b), icon, 18.0, ink);
-            if show_percent {
-                ui.center(&level, row, 12.0, 600, ink);
+            if show_inside {
+                draw_battery_inside(ui, r, b, &c);
+            } else {
+                let mut row = r;
+                let icon = if show_percent { row.cut_left(24.0) } else { r };
+                ui.p.icon(battery_glyph(b), icon, 18.0, ink);
+                if show_percent {
+                    ui.center(&level, row, 12.0, 600, ink);
+                }
             }
             details.push(format!("电量 {level} · {}", super::quick::battery(b)));
         });
@@ -1112,11 +1285,22 @@ fn launcher(f: &mut Flow, st: &State, ctx: Ctx) {
     }
     // The launcher is a single circle. Its attachment point only affects layout.
     f.add(H, |ui, r| {
-        let [mint, violet, _] = luma_colors(&c);
-        for y in 0..3 {
-            for x in 0..3 {
-                let square = rect(r.cx() - 10.0 + x as f32 * 7.5, r.cy() - 10.0 + y as f32 * 7.5, 5.0, 5.0);
-                ui.p.fill(square, 1.6, mint.mix(violet, (x + y) as f32 / 4.0));
+        let pane = 7.6;
+        let gap = 1.8;
+        let total = pane * 2.0 + gap;
+        let ox = r.cx() - total * 0.5;
+        let oy = r.cy() - total * 0.5;
+        let (tl, br) = if c.edge.is_some() {
+            (c.text, c.text)
+        } else if c.dark {
+            (rgb(0x60cdff), rgb(0x0078d4))
+        } else {
+            (rgb(0x2899f5), rgb(0x005fb8))
+        };
+        for y in 0..2 {
+            for x in 0..2 {
+                let square = rect(ox + x as f32 * (pane + gap), oy + y as f32 * (pane + gap), pane, pane);
+                ui.p.fill(square, 1.1, tl.mix(br, (x + y) as f32 * 0.5));
             }
         }
         let s = ui.spot(r, "应用启动台", H * 0.5, Act::Toggle(What::Start));
@@ -1306,6 +1490,21 @@ fn reading(f: &mut Flow, name: &str, fraction: Option<f32>, col: Color) {
 /// The slot widths depend only on enabled controls, clock format and timer visibility.
 /// A numerical change or temporarily missing data must not move the dock.
 fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
+    if uses_top_line(st) {
+        let line_w = st.cfg.general.island_line_w.clamp(36.0, 140.0);
+        let line_h = st.cfg.general.island_line_h.clamp(2.0, 8.0);
+        let total_w = line_w + 28.0;
+        let c = f.c;
+        f.h = 14.0;
+        f.add(total_w, |ui, r| {
+            let line = r.center(line_w, line_h);
+            let fill = if c.dark { rgb(0x141417).alpha(0.92) } else { rgb(0x182235).alpha(0.72) };
+            let rim = if c.dark { Color::WHITE.alpha(0.24) } else { Color::WHITE.alpha(0.35) };
+            ui.p.fill(line, line_h * 0.5, fill);
+            ui.p.stroke(line.inset(0.5, 0.5), (line_h * 0.5 - 0.5).max(0.0), 1.0, rim);
+        });
+        return;
+    }
     let c = f.c;
     let [mint, violet, sky] = luma_colors(&c);
     let available = dashboard_room(st, ctx);
@@ -1422,6 +1621,7 @@ mod tests {
         use super::*;
         let gfx = smooth_compose::Gfx::fonts().unwrap();
         let mut st = State::new(Default::default(), plain());
+        st.cfg.general.classic_island = false;
         st.cfg.general.show_load = true;
         st.cfg.general.show_quota = true;
         let width = |st: &State| size(st, &gfx, crate::ui::tests::screen(1080.0), Island::Pill).0;
@@ -1471,10 +1671,15 @@ mod tests {
             assert_eq!(size(&st, &gfx, ctx, Island::Apps), (10.0, H));
         }
         st.cfg.general.fusion = FusionLayout::Split;
+        st.cfg.general.classic_island = false;
         assert_eq!(merged_extra(&st, &gfx, ctx), 0.0);
         let out = easel.draw(&st, ctx, size(&st, &gfx, ctx, Island::Pill), |ui| draw(ui, Island::Pill));
         assert_eq!(out.spots.len(), 1);
         assert!(matches!(out.spots[0].act, Act::Toggle(What::Home)));
+        st.cfg.general.classic_island = true;
+        let strip_out = easel.draw(&st, ctx, size(&st, &gfx, ctx, Island::Pill), |ui| draw(ui, Island::Pill));
+        assert_eq!(strip_out.spots.len(), 1);
+        assert!(matches!(strip_out.spots[0].act, Act::Toggle(What::IslandHub)));
     }
 
     #[test]
@@ -1649,7 +1854,7 @@ mod tests {
         for label in ["英", "中"] {
             st.keyboard.sign = Some(label);
             let dim = size(&st, &gfx, ctx, Island::Status);
-            assert_eq!(dim.0, base.0 + 32.);
+            assert_eq!(dim.0, base.0 + IME_CELL);
             let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
             assert_eq!(o.spots.len(), 4);
             assert!(matches!(o.spots[1].act, Act::SwitchInput));
@@ -1660,6 +1865,33 @@ mod tests {
         }
         st.cfg.general.input_status = false;
         assert_eq!(size(&st, &gfx, ctx, Island::Status), base);
+    }
+
+    #[test]
+    fn luma_pinned_tray_icons_sit_between_chevron_and_ime() {
+        use super::*;
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.for_preview();
+        st.cfg.bar.tray_pins = vec![HONOR_PC_MANAGER_PIN.into()];
+        let mut icon = smooth_platform::tray::Icon::default();
+        icon.pin_key = "running:pcmanagertray".into();
+        icon.tip = "荣耀电脑管家".into();
+        icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        st.tray = vec![icon];
+        st.keyboard.id = 0x804;
+        st.keyboard.layouts.push(smooth_core::keyboard::Layout { id: 0x804, name: "中文输入法".into(), language: "zh".into(), ..Default::default() });
+        st.keyboard.sign = Some("中");
+        let ctx = screen(1080.);
+        let gfx = smooth_compose::Gfx::fonts().unwrap();
+        let o = Easel::new().draw(&st, ctx, size(&st, &gfx, ctx, Island::Status), |ui| draw(ui, Island::Status));
+        assert_eq!(o.spots.len(), 5);
+        assert!(matches!(o.spots[0].act, Act::Toggle(What::Widget(Island::Tray))));
+        assert_eq!(o.spots[1].label, "荣耀电脑管家");
+        assert!(matches!(o.spots[2].act, Act::SwitchInput));
+        assert!(matches!(o.spots[3].act, Act::Toggle(What::Widget(Island::Status))));
+        assert!(o.spots[0].r.right() <= o.spots[1].r.x);
+        assert!(o.spots[1].r.right() <= o.spots[2].r.x);
     }
     #[test]
     fn luma_status_slots_follow_power_calendar_and_display_preferences() {
@@ -1679,20 +1911,22 @@ mod tests {
                 let dim = size(&st, &gfx, ctx, Island::Apps);
                 assert_eq!(dim.0, dock_base(&st, ctx));
                 let dim = size(&st, &gfx, ctx, Island::Status);
-                assert_eq!(dim, (258.0, H));
+                assert_eq!(dim, (216.0, H));
                 let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
                 assert_eq!(o.spots.len(), 3);
                 assert!(o.spots.windows(2).all(|x| x[0].r.right() <= x[1].r.x));
                 assert!(o.spots.iter().all(|s| matches!(s.alt, Act::Open(What::Menu(Menu::Bar))) && s.tip.is_some()));
                 assert!(matches!(o.spots[0].act, Act::Toggle(What::Widget(Island::Tray))));
+                assert_eq!(o.spots[0].r.w, 20.0);
+                assert_eq!(o.spots[0].r.cx(), 20.0);
                 let group = &o.spots[1];
                 assert!(matches!(group.act, Act::Toggle(What::Widget(Island::Status))));
                 assert!(group.detail.contains("有线网络") && group.detail.contains("55%") && group.detail.contains("100%"));
                 assert_eq!(group.glow, Some(11.0));
                 // One unbroken highlight including both joins and the percentage, excluding tray and calendar.
-                for x in [64.0, 80.0, 96.0, 112.0, 128.0, 157.0] {
+                for x in [55.0, 68.0, 81.0, 94.0, 118.0, 145.0] {
                     assert!(group.r.contains(x, 20.0));
-                    assert_eq!(o.speaker.unwrap().contains(x, 20.0), x == 96.0);
+                    assert_eq!(o.speaker.unwrap().contains(x, 20.0), x == 81.0);
                 }
                 assert!(matches!(o.spots[2].act, Act::Toggle(What::Calendar)));
                 assert!(o.spots[2].r.right() <= dim.0);
@@ -1708,7 +1942,7 @@ mod tests {
         assert_eq!(o.spots.len(), 3);
         assert!(o.spots[1].detail.contains("网络状态不可用") && o.spots[1].detail.contains("音频不可用"));
         assert!(matches!(o.spots[1].act, Act::Toggle(What::Widget(Island::Status))));
-        assert_eq!(o.spots[1].r.w, 62.0);
+        assert_eq!(o.spots[1].r.w, 50.0);
         for symbol in [Symbol::Sound, Symbol::Clock, Symbol::Network] {
             st.cfg.status.show(symbol, false);
         }
@@ -1740,22 +1974,64 @@ mod tests {
             }
             let group = &o.spots[1];
             assert!(matches!(group.act, Act::Toggle(What::Widget(Island::Status))));
-            let cells = mask.count_ones() + u32::from(mask & 4 != 0);
-            assert_eq!(group.r.w, cells as f32 * 32.0 - 2.0);
-            for i in 0..cells {
-                let x = 64.0 + i as f32 * 32.0;
+            let net_w = if mask & 1 != 0 { QUICK_CELL } else { 0.0 };
+            let sound_w = if mask & 2 != 0 { QUICK_CELL } else { 0.0 };
+            let bat_w = if mask & 4 != 0 { BATTERY_OUTSIDE_CELL } else { 0.0 };
+            assert_eq!(group.r.w, net_w + sound_w + bat_w - 2.0);
+            let mut cursor = 42.0;
+            if mask & 1 != 0 {
+                let x = cursor + QUICK_CELL * 0.5;
                 assert!(group.r.contains(x, 20.0));
-                assert_eq!(o.speaker.is_some_and(|r| r.contains(x, 20.0)), mask & 2 != 0 && i == u32::from(mask & 1));
+                assert!(!o.speaker.is_some_and(|r| r.contains(x, 20.0)));
+                cursor += QUICK_CELL;
+            }
+            if mask & 2 != 0 {
+                let x = cursor + QUICK_CELL * 0.5;
+                assert!(group.r.contains(x, 20.0));
+                assert!(o.speaker.is_some_and(|r| r.contains(x, 20.0)));
+                cursor += QUICK_CELL;
+            }
+            if mask & 4 != 0 {
+                let x = cursor + BATTERY_OUTSIDE_CELL * 0.5;
+                assert!(group.r.contains(x, 20.0));
+                assert!(!o.speaker.is_some_and(|r| r.contains(x, 20.0)));
             }
         }
         // At this width the battery remains but its percentage is hidden.
-        let ctx = Ctx { w: 600.0, ..screen(800.0) };
+        let ctx = Ctx { w: 540.0, ..screen(800.0) };
         let dim = size(&st, &gfx, ctx, Island::Status);
-        assert_eq!(dim, (226.0, H));
+        assert_eq!(dim, (184.0, H));
         let o = easel.draw(&st, ctx, dim, |ui| draw(ui, Island::Status));
-        assert!(o.spots[1].r.contains(128.0, 20.0));
-        assert!(!o.spots[1].r.contains(157.0, 20.0));
-        assert!(o.spots[2].r.contains(157.0, 20.0));
+        assert!(o.spots[1].r.contains(107.0, 20.0));
+        assert!(!o.spots[1].r.contains(125.0, 20.0));
+        assert!(o.spots[2].r.contains(125.0, 20.0));
+    }
+
+    #[test]
+    fn luma_battery_percent_supports_off_inside_and_outside() {
+        use super::*;
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::config::Percentage;
+        let mut st = state();
+        st.cfg.for_preview();
+        st.battery = Some(smooth_platform::power::Battery { percent: 82, charging: false, plugged: false, saver: false, minutes: None });
+        let gfx = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = screen(1080.0);
+        let easel = Easel::new();
+
+        st.cfg.status.battery_percent = Percentage::Never;
+        let w_off = size(&st, &gfx, ctx, Island::Status).0;
+        easel.draw(&st, ctx, (w_off, H), |ui| draw(ui, Island::Status));
+
+        st.cfg.status.battery_percent = Percentage::Inside;
+        let w_in = size(&st, &gfx, ctx, Island::Status).0;
+        easel.draw(&st, ctx, (w_in, H), |ui| draw(ui, Island::Status));
+
+        st.cfg.status.battery_percent = Percentage::Always;
+        let w_out = size(&st, &gfx, ctx, Island::Status).0;
+        easel.draw(&st, ctx, (w_out, H), |ui| draw(ui, Island::Status));
+
+        assert!(w_in > w_off && w_out > w_in, "off={w_off} in={w_in} out={w_out}");
     }
 
     #[test]
@@ -1910,6 +2186,96 @@ mod tests {
         assert_eq!(look(18, false, false, true), (g::SAVER[2], c.warn));
         assert_eq!(look(8, false, false, true), (g::SAVER[1], c.bad), "nearly empty counts for more");
     }
+    #[test]
+    fn luma_status_preview_pins_inserts_reorders_and_marks_leaving() {
+        use super::*;
+        use crate::ui::tests::{screen, state};
+        let mut st = state();
+        let icon = |key: &str| {
+            let mut i = smooth_platform::tray::Icon::default();
+            i.pin_key = key.to_owned();
+            i.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+            i
+        };
+        st.tray = vec![icon("a"), icon("b"), icon("c")];
+        st.cfg.bar.tray_pins = vec!["a".into(), "b".into()];
+        let gfx = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = screen(1080.0);
+        let base_w = size(&st, &gfx, ctx, Island::Status).0;
+
+        // Resting state.
+        assert_eq!(
+            preview_status_pins(&st, ctx),
+            vec![StatusPin { index: 0, kind: StatusPinKind::Normal }, StatusPin { index: 1, kind: StatusPinKind::Normal }]
+        );
+
+        // Preview inserting unpinned "c" before "a" widens status bar by one cell without changing committed pins.
+        st.tray_drag = Some(TrayDrag { key: "c".into(), pinned: false, to: TrayDrop::Pin(Some("a".into())) });
+        assert_eq!(status_pins(&st, ctx), vec![0, 1]);
+        assert_eq!(
+            preview_status_pins(&st, ctx),
+            vec![
+                StatusPin { index: 2, kind: StatusPinKind::Preview },
+                StatusPin { index: 0, kind: StatusPinKind::Normal },
+                StatusPin { index: 1, kind: StatusPinKind::Normal },
+            ]
+        );
+        assert_eq!(size(&st, &gfx, ctx, Island::Status).0, base_w + STATUS_CELL);
+
+        // Preview inserting unpinned "c" at the end.
+        st.tray_drag = Some(TrayDrag { key: "c".into(), pinned: false, to: TrayDrop::Pin(None) });
+        assert_eq!(
+            preview_status_pins(&st, ctx),
+            vec![
+                StatusPin { index: 0, kind: StatusPinKind::Normal },
+                StatusPin { index: 1, kind: StatusPinKind::Normal },
+                StatusPin { index: 2, kind: StatusPinKind::Preview },
+            ]
+        );
+
+        // Reordering pinned "a" to the end keeps the same width.
+        st.tray_drag = Some(TrayDrag { key: "a".into(), pinned: true, to: TrayDrop::Pin(None) });
+        assert_eq!(
+            preview_status_pins(&st, ctx),
+            vec![StatusPin { index: 1, kind: StatusPinKind::Normal }, StatusPin { index: 0, kind: StatusPinKind::Preview }]
+        );
+        assert_eq!(size(&st, &gfx, ctx, Island::Status).0, base_w);
+
+        // Dragging pinned "a" to Out or Keep marks it Leaving and keeps the exact same width so chevron stays put.
+        for to in [TrayDrop::Out, TrayDrop::Keep] {
+            st.tray_drag = Some(TrayDrag { key: "a".into(), pinned: true, to });
+            assert_eq!(
+                preview_status_pins(&st, ctx),
+                vec![StatusPin { index: 0, kind: StatusPinKind::Leaving }, StatusPin { index: 1, kind: StatusPinKind::Normal }]
+            );
+            assert_eq!(size(&st, &gfx, ctx, Island::Status).0, base_w);
+        }
+    }
+
+    #[test]
+    fn luma_status_drop_slot_is_stable_across_expansion() {
+        use super::*;
+        let sr_old = rect(800.0, 1000.0, 200.0, H);
+        // LTR: expanding leftward keeps right-anchored pins fixed.
+        let sr_new_ltr = rect(sr_old.x - STATUS_CELL, sr_old.y, sr_old.w + STATUS_CELL, H);
+        for x in [790.0, 810.0, 833.0, 834.0, 848.0, 861.0, 862.0, 876.0, 889.0, 890.0, 950.0] {
+            let before = status_drop_slot(sr_old, x, 3, true, false);
+            let after = status_drop_slot(sr_new_ltr, x, 3, false, false);
+            assert_eq!(before, after, "LTR x={x}");
+        }
+        // RTL: expanding rightward keeps left-anchored chevron fixed.
+        let sr_new_rtl = rect(sr_old.x, sr_old.y, sr_old.w + STATUS_CELL, H);
+        for x in [850.0, 909.0, 910.0, 924.0, 937.0, 938.0, 952.0, 965.0, 966.0, 980.0, 1010.0] {
+            let before = status_drop_slot(sr_old, x, 3, true, true);
+            let after = status_drop_slot(sr_new_rtl, x, 3, false, true);
+            assert_eq!(before, after, "RTL x={x}");
+        }
+        assert!(status_over_chevron(sr_old, sr_old.x + 20.0, false));
+        assert!(!status_over_chevron(sr_old, sr_old.x + 35.0, false));
+        assert!(status_over_chevron(sr_old, sr_old.right() - 20.0, true));
+        assert!(!status_over_chevron(sr_old, sr_old.right() - 35.0, true));
+    }
+
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");

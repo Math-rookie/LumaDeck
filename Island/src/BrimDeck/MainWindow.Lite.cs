@@ -81,7 +81,7 @@ public partial class MainWindow
         RefreshProcessFilter();
         bool usage = _app.UsageEnabled && IsUsagePage && Settings.UsagePage && Settings.StatisticsProviders.Count > 0;
         ModelChartButton.Visibility = usage ? Visibility.Visible : Visibility.Collapsed;
-        AIUsageButton.ToolTip = usage && !_details ? "AI 用量 · 再次点击查看全部明细" : "AI 用量";
+        AIUsageButton.ToolTip = "AI 用量";
         TickResetLabels();
         if (!usage || _details) return;
 

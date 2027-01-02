@@ -1,4 +1,4 @@
-"""Validate LumaDeck 0.2.19 on a randomly named inactive Win32 desktop.
+"""Validate LumaDeck 0.2.20 on a randomly named inactive Win32 desktop.
 No desktop switch, real user input, clipboard access or screenshots.
 Pass --ai-panel-only after the exe path to exercise the WPF page in an isolated profile.
 Pass --close-only after the exe path to run the window-close checks separately."""

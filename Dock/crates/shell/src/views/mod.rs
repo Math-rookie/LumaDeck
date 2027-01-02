@@ -3,6 +3,7 @@ pub mod bar;
 pub mod chat_hint;
 pub mod clips;
 pub mod home;
+pub mod island_hub;
 pub mod marks;
 pub mod menu;
 pub mod note;
@@ -60,6 +61,7 @@ pub mod topic {
 pub fn title(st: &State, w: &What) -> String {
     use smooth_core::i18n::tr;
     match w {
+        What::IslandHub => "灵动岛".into(),
         What::Home => tr("Home").into(),
         What::Player => tr("Music").into(),
         What::StartFolder(_) => st.start_folder().map_or_else(|| tr("Folder").into(), |f| f.name.clone()),
@@ -115,6 +117,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
+        What::IslandHub => STATS | LIMITS | CLOCK | AGENDA | TIMER | VIEW | EDIT | ICONS,
         What::Home => TIMER | STATS | LIMITS | POWER | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW,
         What::Player => MEDIA | SOUND | ICONS | VIEW,
         What::Start | What::StartFolder(_) => SEARCH | ICONS | APPS | EDIT | VIEW,
@@ -194,6 +197,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::ChatHint(h) => (format!("chat{h:?}"), String::new()),
+        What::IslandHub => ("island_hub".into(), format!("{:?}|{}|{}|{}", st.island_tab, st.pricing_view, st.pricing_adding, st.usage_calendar_open)),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Player => ("player".into(), (st.tab == Tab::Lyrics).to_string()),
         What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
@@ -212,6 +216,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
+        What::IslandHub => island_hub::size(st, ctx),
         What::Home => home::size(st, ctx),
         What::Player => home::player_size(st),
         What::Calendar => home::month_size(st, ctx),
@@ -258,6 +263,7 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Windows(_) => return widgets::PREVIEW_RADIUS,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Calendar | What::Note => 24.0,
+        What::IslandHub => return island_hub::radius(st),
         _ => 28.0,
     };
     round * st.cfg.look.corners / 100.0
@@ -266,6 +272,7 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
 pub fn draw(ui: &mut Ui, w: &What) {
     match w {
         What::Island(i) => bar::draw(ui, *i),
+        What::IslandHub => island_hub::draw(ui),
         What::Home => home::draw(ui),
         What::Player => home::draw_player(ui),
         What::Calendar => home::month(ui),
@@ -302,6 +309,7 @@ pub use home::{day, day_row};
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Home | What::Player => home::body(ui),
+        What::IslandHub => island_hub::body(ui),
         What::Start => start::body(ui),
         What::StartFolder(_) => start::folder_body(ui),
         What::Clips => clips::body(ui),
@@ -355,7 +363,7 @@ mod tests {
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
         // The words take the place of the title, and that of the next line is no news.
-        let line = |at| smooth_core::lyrics::Line { at, text: "La".into() };
+        let line = |at| smooth_core::lyrics::Line::plain(at, "La".into());
         st.lyrics = Some([line(0.0), line(1.0)].into());
         let words = pill(&st, 2);
         assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));

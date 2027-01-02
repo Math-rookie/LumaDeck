@@ -418,7 +418,11 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             } else {
                 song = Default::default();
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|t| !t.title.is_empty());
+            let now = watch
+                .as_ref()
+                .and_then(|w| read(&w.session, &song, &all).ok())
+                .filter(|t| !t.title.is_empty())
+                .or_else(kugou_window_fallback);
             if now != last {
                 last = now.clone();
                 post(now);
@@ -430,6 +434,42 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         }
     });
     tx
+}
+
+fn kugou_window_fallback() -> Option<Track> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowTextW};
+    unsafe {
+        let h = FindWindowW(w!("kugou_ui"), None).ok()?;
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, &mut buf);
+        if n <= 0 {
+            return None;
+        }
+        let raw = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+        if raw.is_empty() || raw == "酷狗音乐" || !raw.contains(" - ") {
+            return None;
+        }
+        let (artist, title) = raw.split_once(" - ")?;
+        let (artist, title) = (artist.trim(), title.trim());
+        if title.is_empty() {
+            return None;
+        }
+        Some(Track {
+            app: "KuGou.exe".into(),
+            title: title.into(),
+            artist: artist.into(),
+            cover: None,
+            playing: false,
+            position: 0.0,
+            duration: 0.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: false,
+            source: None,
+            sources: 1,
+        })
+    }
 }
 
 #[cfg(test)]

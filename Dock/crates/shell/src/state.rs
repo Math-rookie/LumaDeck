@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     Island(Island),
+    /// Native pure-Rust top Dynamic Island hub (Monitor / AI Usage / Pricing / Calendar & Timer).
+    IslandHub,
     Home,
     /// The music card of Home on its own.
     Player,
@@ -144,6 +146,7 @@ pub enum Page {
     Islands,
     /// Their icons on the bar, their windows and the switching between them.
     Apps,
+    Music,
     Home,
     Quick,
     Search,
@@ -155,8 +158,26 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] =
+        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Music, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IslandTab {
+    #[default]
+    Usage,
+    Stats,
+    Monitor,
+    Processes,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorSort {
+    #[default]
+    Cpu,
+    Memory,
+    Gpu,
+    Network,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,6 +213,13 @@ pub enum Field {
     Clips,
     /// The search in the settings.
     Find,
+    /// Search box inside the native Model Pricing tab.
+    PricingSearch,
+    /// Manual model pricing inline editor fields.
+    PriceModel,
+    PriceIn,
+    PriceOut,
+    PriceCache,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,6 +427,27 @@ pub enum Act {
     NativeOverflow(u32),
     ShowTaskbar,
     SmartDock,
+    RetryImmersion,
+    RestoreTaskbar,
+    MusicOpenPanel,
+    MusicOpenFocus,
+    MusicOpenSettings,
+    MusicResetGlobalPos,
+    MusicResetDockPos,
+    IslandTab(IslandTab),
+    MonitorSort(MonitorSort),
+    UsageFilter(smooth_core::ai_history::DateFilter),
+    UsagePickMonth(i32),
+    UsageToggleCalendar,
+    PricingRefresh,
+    PricingToggleView(bool),
+    PricingToggleAdd(bool),
+    PricingSaveManual,
+    PricingDeleteManual(String),
+    PricingEditModel(String),
+    ToggleAiReminder(usize),
+    BackupExport,
+    BackupImport,
     ChooseRule(bool),
     OpenNetworks,
     NetworkSettings,
@@ -624,6 +673,8 @@ pub struct TrayDrag {
     pub to: TrayDrop,
 }
 
+pub(crate) const HONOR_PC_MANAGER_PIN: &str = "accessible:荣耀电脑管家:0";
+
 // A launcher may be replaced by its real Explorer button as soon as Windows
 // creates the overflow tree. Alias for sorting and visual pins only, never for routing clicks.
 pub(crate) fn tray_order_key(key: &str) -> String {
@@ -637,6 +688,9 @@ pub(crate) fn tray_order_key(key: &str) -> String {
         "wemeetapp" => "腾讯会议",
         "baidunetdisk" => "百度网盘",
         "mspcmanager" => "微软电脑管家",
+        "pcmanagertray" | "pcmanager" => "荣耀电脑管家",
+        "hnofficecentertray" | "hnofficecenter" => "荣耀超级工作台",
+        "controlcentertrayui" => "荣耀控制中心",
         "securityhealthsystray" => "windows安全中心",
         _ => stem,
     };
@@ -761,6 +815,20 @@ pub struct State {
     pub keyboard_until: Option<Instant>,
 
     pub classic_open: bool,
+    pub island_tab: IslandTab,
+    pub monitor_sort: MonitorSort,
+    pub proc_net_state: os::proc_net::ProcNetState,
+    pub proc_net: Vec<os::proc_net::ProcNetRate>,
+    pub ai_providers: Vec<smooth_core::ai_history::ProviderUsage>,
+    pub usage_filter: smooth_core::ai_history::DateFilter,
+    pub usage_calendar_open: bool,
+    pub usage_calendar_month: Date,
+    pub pricing: smooth_core::pricing::PricingCatalog,
+    pub pricing_status: String,
+    pub pricing_view: bool,
+    pub pricing_adding: bool,
+    pub ai_reminders: [bool; 4],
+    pub lyrics_key: String,
     pub signals: crate::chat::Signals,
     pub trial_toggle: bool,
     pub smart_requested: bool,
@@ -994,6 +1062,20 @@ impl State {
             keyboard: Default::default(),
             keyboard_until: None,
             classic_open: false,
+            island_tab: IslandTab::Usage,
+            monitor_sort: MonitorSort::Cpu,
+            proc_net_state: os::proc_net::ProcNetState::Inactive,
+            proc_net: Vec::new(),
+            ai_providers: Vec::new(),
+            usage_filter: smooth_core::ai_history::DateFilter::Today,
+            usage_calendar_open: false,
+            usage_calendar_month: Date::new(Date::of(now).y, Date::of(now).m, 1),
+            pricing: smooth_core::pricing::PricingCatalog::bundled(),
+            pricing_status: String::new(),
+            pricing_view: false,
+            pricing_adding: false,
+            ai_reminders: [true; 4],
+            lyrics_key: String::new(),
             signals: Default::default(),
             trial_toggle: false,
             smart_requested: false,
@@ -1390,17 +1472,56 @@ impl State {
     }
     /// All tray icons somebody wants to see, in their order for the panels.
     /// Lookup only. Never launch a command from a registry value or an accessibility name.
+    fn tray_app_for_path(&self, path: &str) -> Option<String> {
+        self.wins
+            .iter()
+            .filter(|w| w.exe.eq_ignore_ascii_case(path))
+            .find_map(|w| self.owner.get(&w.hwnd).cloned())
+            .or_else(|| self.apps.iter().find(|a| !a.shared && !a.id.is_empty() && a.target.eq_ignore_ascii_case(path)).map(|a| a.id.clone()))
+            .or_else(|| {
+                let stem = os::util::file_stem(path).to_ascii_lowercase();
+                let (targets, name): (&[&str], &str) = match stem.as_str() {
+                    "pcmanagertray" => (&["pcmanager"], "荣耀电脑管家"),
+                    "hnofficecentertray" => (&["hnofficecenter", "hnworkstationlauncher", "hihonornote"], "荣耀超级工作台"),
+                    _ => return None,
+                };
+                self.apps.iter().find(|a| !a.shared && !a.id.is_empty() && (targets.iter().any(|t| os::util::file_stem(&a.target).eq_ignore_ascii_case(t)) || a.name == name)).map(|a| a.id.clone())
+            })
+    }
+
     pub fn tray_app(&self, index: usize) -> Option<String> {
         let icon = self.tray.get(index)?;
         let path = os::tray::shortcut_path(icon)?;
         if let Some(client) = os::tray::chat_kind(icon) {
             return self.chat_owner(path).or_else(|| self.chat_app(client).map(|a| a.id.clone()));
         }
-        self.wins
-            .iter()
-            .filter(|w| w.exe.eq_ignore_ascii_case(path))
-            .find_map(|w| self.owner.get(&w.hwnd).cloned())
-            .or_else(|| self.apps.iter().find(|a| !a.shared && !a.id.is_empty() && a.target.eq_ignore_ascii_case(path)).map(|a| a.id.clone()))
+        self.tray_app_for_path(path)
+    }
+
+    pub fn tray_matched_app(&self, index: usize) -> Option<String> {
+        let icon = self.tray.get(index)?;
+        let path = os::tray::app_path(icon)?;
+        if let Some(client) = os::tray::chat_kind(icon) {
+            return self.chat_owner(path).or_else(|| self.chat_app(client).map(|a| a.id.clone()));
+        }
+        self.tray_app_for_path(path)
+    }
+
+    pub(crate) fn seed_honor_default_pin(&mut self) -> bool {
+        if self.cfg.bar.honor_tray_seeded {
+            return false;
+        }
+        let present = self.tray.iter().any(|i| i.available() && tray_order_key(&i.pin_key) == HONOR_PC_MANAGER_PIN);
+        if !present {
+            return false;
+        }
+        self.cfg.bar.honor_tray_seeded = true;
+        let hidden = self.cfg.bar.tray_hidden.iter().any(|k| tray_order_key(k) == HONOR_PC_MANAGER_PIN);
+        let pinned = self.cfg.bar.tray_pins.iter().any(|k| tray_order_key(k) == HONOR_PC_MANAGER_PIN);
+        if !hidden && !pinned {
+            self.cfg.bar.tray_pins.push(HONOR_PC_MANAGER_PIN.to_owned());
+        }
+        true
     }
 
     pub fn pinned_indices(&self) -> Vec<usize> {
@@ -1815,6 +1936,55 @@ pub mod tests {
         assert_eq!(st.tray_icons(), [2, 1, 0]);
         st.tray.push(icon("running:wechat"));
         assert!(st.swapped_tray_order("accessible:微信:0", "middle").is_none());
+    }
+
+    #[test]
+    fn luma_honor_tray_keys_match_and_seed_only_pc_manager_once() {
+        let mut st = with(vec![
+            os::apps::App { id: "Honor.PCManager".into(), name: "荣耀电脑管家".into(), target: r"C:\Program Files\HONOR\PCManager\PCManager.exe".into(), ..Default::default() },
+            os::apps::App { id: "Honor.Office".into(), name: "荣耀超级工作台".into(), target: r"C:\Program Files\HONOR\OfficeCenter\HnWorkStationLauncher.exe".into(), ..Default::default() },
+        ]);
+        assert_eq!(tray_order_key("running:pcmanagertray"), HONOR_PC_MANAGER_PIN);
+        assert_eq!(tray_order_key("running:pcmanager"), HONOR_PC_MANAGER_PIN);
+        assert_eq!(tray_order_key("running:hnofficecentertray"), "accessible:荣耀超级工作台:0");
+        assert_eq!(tray_order_key("running:controlcentertrayui"), "accessible:荣耀控制中心:0");
+
+        let icon = |key: &str| {
+            let mut i = os::tray::Icon::default();
+            i.pin_key = key.to_owned();
+            i.image = Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+            i
+        };
+        assert!(!st.seed_honor_default_pin());
+        assert!(!st.cfg.bar.honor_tray_seeded);
+
+        st.tray = vec![icon("running:hnofficecentertray"), icon("running:controlcentertrayui"), icon("running:pcmanagertray")];
+        assert!(st.seed_honor_default_pin());
+        assert!(st.cfg.bar.honor_tray_seeded);
+        assert_eq!(st.cfg.bar.tray_pins, [HONOR_PC_MANAGER_PIN]);
+
+        let unpin = TrayDrag { key: "running:pcmanagertray".into(), pinned: true, to: TrayDrop::Out };
+        unpin.local_pin(&mut st.cfg.bar);
+        assert!(st.cfg.bar.tray_pins.is_empty());
+        assert!(!st.seed_honor_default_pin());
+        assert!(st.cfg.bar.tray_pins.is_empty());
+
+        assert_eq!(st.tray_app_for_path(r"C:\Program Files\HONOR\PCManager\PCManagerTray.exe").as_deref(), Some("Honor.PCManager"));
+        assert_eq!(st.tray_app_for_path(r"C:\Program Files\HONOR\OfficeCenter\HnOfficeCenterTray.exe").as_deref(), Some("Honor.Office"));
+        assert_eq!(st.tray_app_for_path(r"C:\Program Files\HONOR\Other\UnknownTray.exe"), None);
+    }
+
+    #[test]
+    fn luma_honor_non_present_pc_never_shows_or_seeds_and_hihonornote_matches() {
+        let mut st = with(vec![
+            os::apps::App { id: "Honor.PCManager".into(), name: "荣耀电脑管家".into(), target: r"C:\Program Files\HONOR\PCManager\PCManager.exe".into(), ..Default::default() },
+            os::apps::App { id: "Honor.Note".into(), name: "荣耀超级工作台".into(), target: r"C:\Program Files\Hihonornote\Hihonornote.exe".into(), ..Default::default() },
+        ]);
+        st.cfg.bar.tray_pins = vec![HONOR_PC_MANAGER_PIN.into()];
+        assert!(st.pinned_indices().is_empty(), "absent Honor app must never appear on non-Honor PCs");
+        assert!(!st.seed_honor_default_pin());
+        assert_eq!(st.tray_app_for_path(r"C:\Program Files\HONOR\OfficeCenter\HnOfficeCenterTray.exe").as_deref(), Some("Honor.Note"));
+        assert_eq!(st.tray_app_for_path(r"C:\Program Files\Hihonornote\Hihonornote.exe").as_deref(), Some("Honor.Note"));
     }
 
     #[test]

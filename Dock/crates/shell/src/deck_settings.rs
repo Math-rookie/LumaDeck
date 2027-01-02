@@ -156,6 +156,29 @@ fn describe(st: &State, form: &mut Form) {
     applications(st, form);
     calendar(st, form);
     launcher(st, form);
+    music(st, form);
+}
+
+fn music(st: &State, f: &mut Form) {
+    let g = &st.cfg.general;
+    f.page("音乐与歌词");
+    f.section("music_core", "音乐胶囊（融合 Melos）");
+    f.toggle("music_enabled", "启用内置音乐与歌词", "有音乐播放时展开底栏音乐胶囊，暂停时缩为圆形续播按钮，播放器未打开时自动隐藏；按住胶囊可左右自由拖动。", g.music_enabled, |c, v| c.general.music_enabled = v);
+    if !g.music_enabled {
+        return;
+    }
+    f.section("music_global", "最大化与全局桌面歌词");
+    f.toggle("music_global_lyrics", "窗口最大化时显示底部正中桌面歌词", "无硬框纯文字桌面歌词，贴底居中并避开触底唤出区；暂停时隐藏，底栏弹起时自动让位。", g.music_global_lyrics, |c, v| c.general.music_global_lyrics = v);
+    if g.music_global_lyrics {
+        f.toggle("music_global_locked", "锁定全局歌词位置并开启鼠标穿透", "锁定后防误拖、鼠标穿透到底层窗口；鼠标移到歌词上点右侧小锁（或按住 Alt 右键歌词）即可随时解锁。", g.music_global_locked, |c, v| c.general.music_global_locked = v);
+        f.toggle("music_global_hover_fade", "锁定时鼠标靠近自动淡出", "鼠标移到全局歌词上时自动变为半透明避让。", g.music_global_hover_fade, |c, v| c.general.music_global_hover_fade = v);
+        f.toggle("music_global_fullscreen", "真正全屏（视频 / 游戏）时也显示歌词", "开启后在全屏下强制使用鼠标穿透模式，避免误触。", g.music_global_fullscreen, |c, v| c.general.music_global_fullscreen = v);
+        f.button("music_reset_pos", "全局歌词位置", "把已拖动过的全局歌词恢复到主屏底部正中。", "归位到底部正中", || Act::MusicResetGlobalPos);
+    }
+    f.section("music_views", "大卡片、专注模式与高级设置");
+    f.button("music_open_panel", "3D 光学圆柱歌词大卡片", "展开 Melos 完整播放器、专辑配色与 3D 滚筒歌词。", "打开歌词大卡片", || Act::MusicOpenPanel);
+    f.button("music_open_focus", "29 款动态光影专注模式", "按需加载 WebView2 渲染全屏光影歌词，关闭即释放。", "打开专注模式", || Act::MusicOpenFocus);
+    f.button("music_open_settings", "Melos 高级设置", "调整双语歌词、歌词源优先级、时间偏移、字体与收藏。", "打开高级设置", || Act::MusicOpenSettings);
 }
 
 fn general(st: &State, f: &mut Form) {
@@ -165,15 +188,25 @@ fn general(st: &State, f: &mut Form) {
     let modes = [(FusionLayout::Split, "上岛下栏"), (FusionLayout::Top, "仅顶部"), (FusionLayout::Dock, "仅 Dock"), (FusionLayout::Merged, "合并到底部")];
     f.pick("layout", "桌面布局", "", g.fusion, &modes, |c, v| c.general.fusion = v);
     if st.installed {
-        let hint = if st.smart_failed {
-            "暂时无法隐藏任务栏。请检查 Windows 任务栏设置，在 Dock 右键菜单中重试。"
-        } else if g.fusion == FusionLayout::Top {
+        let hint = if g.fusion == FusionLayout::Top {
             "仅顶部布局会保留 Windows 任务栏。切回含 Dock 的布局后生效。"
+        } else if st.smart_failed {
+            "偏好已开启，但当前未生效（已退回普通 Dock 模式）。请点击下方「重试智能沉浸」或检查 Windows 任务栏设置。"
+        } else if g.smart_immersion && st.smart_dock {
+            "当前运行正常：已隐藏 Windows 任务栏，窗口最大化时触底唤出 Dock，退出时自动恢复。"
+        } else if g.smart_immersion {
+            "偏好已开启，正在等待接管 Windows 原生任务栏。"
         } else {
-            "隐藏 Windows 任务栏。窗口最大化时触底唤出 Dock，退出时恢复原生任务栏。"
+            "已关闭：保留 Windows 原生任务栏。开启后窗口最大化时触底唤出 Dock，退出时自动恢复。"
         };
         // A failed lease must not conceal a saved opt-in: let the user turn it off.
         f.switch("immersion", "智能沉浸模式", hint, g.smart_immersion, |_| Act::SmartDock);
+        if st.smart_failed && g.smart_immersion && g.fusion != FusionLayout::Top {
+            f.button("immersion_retry", "智能沉浸未生效", "先安全检查并恢复遗留的任务栏状态，再重新开启智能沉浸。", "重试智能沉浸", || Act::RetryImmersion);
+        }
+        if st.smart_failed || (!st.smart_dock && crate::immersion::has_orphan_lease()) {
+            f.button("restore_taskbar", "恢复 Windows 原生任务栏", "检测到可能由 LumaDeck 遗留的任务栏异常，点击安全恢复原生任务栏与工作区。", "恢复任务栏", || Act::RestoreTaskbar);
+        }
     }
     let top = matches!(g.fusion, FusionLayout::Split | FusionLayout::Top);
     if top {
@@ -283,9 +316,24 @@ fn dock(st: &State, f: &mut Form) {
     f.toggle("locked", "锁定图标位置", "禁止拖动图标排序", b.locked, |c, v| c.bar.locked = v);
     f.section("status", "状态栏");
     for (key, label, symbol) in
-        [("status_clock", "时间与日历", Symbol::Clock), ("status_battery", "电量百分比", Symbol::Battery), ("status_network", "网络状态", Symbol::Network), ("status_sound", "音量状态", Symbol::Sound)]
+        [("status_clock", "时间与日历", Symbol::Clock), ("status_battery", "电池图标", Symbol::Battery), ("status_network", "网络状态", Symbol::Network), ("status_sound", "音量状态", Symbol::Sound)]
     {
         f.toggle(key, label, "", cfg.status.shows(symbol), move |c, v| c.status.show(symbol, v));
+    }
+    if cfg.status.shows(Symbol::Battery) {
+        let bp = match cfg.status.battery_percent {
+            Percentage::Never => Percentage::Never,
+            Percentage::Inside => Percentage::Inside,
+            Percentage::Always | Percentage::Low => Percentage::Always,
+        };
+        f.pick(
+            "status_battery_percent",
+            "电池电量数值",
+            "选择不显示百分比、嵌在电池图标内，或显示在电池右侧。",
+            bp,
+            &[(Percentage::Never, "不显示"), (Percentage::Inside, "电池内"), (Percentage::Always, "电池外")],
+            |c, v| c.status.battery_percent = v,
+        );
     }
     f.toggle("input_status", "输入法状态", "左键切换中英文或键盘，右键选择输入法", cfg.general.input_status, |c, v| c.general.input_status = v);
     f.toggle("desktop_corner", "右下角显示桌面", "点击屏幕右下角显示桌面，再点还原窗口", cfg.general.desktop_corner, |c, v| c.general.desktop_corner = v);
@@ -441,8 +489,9 @@ mod tests {
         assert!(!line.contains(['\r', '\n']));
         let pages: Value = serde_json::from_str(&line).unwrap();
         let pages = pages["pages"].as_array().unwrap();
-        assert_eq!(pages.len(), 6);
+        assert_eq!(pages.len(), 7);
         assert_eq!(pages[0]["title"], "常规");
+        assert_eq!(pages[6]["title"], "音乐与歌词");
         pages.iter().flat_map(|p| p["rows"].as_array().unwrap().iter().cloned()).collect()
     }
 
@@ -527,14 +576,26 @@ mod tests {
         assert!(matches!(action(&st, "immersion", 1), Some(Act::SmartDock)));
         assert!(matches!(action(&st, "autostart", 0), Some(Act::Autostart(false))));
         st.cfg.general.smart_immersion = true;
+        st.smart_dock = true;
+        st.smart_failed = false;
+        let running = rows(&st).into_iter().find(|r| r["key"] == "immersion").unwrap();
+        assert_eq!(running["value"], 1);
+        assert!(running["hint"].as_str().unwrap().contains("运行正常"));
+        assert!(action(&st, "immersion_retry", 0).is_none());
+
+        st.smart_dock = false;
         st.smart_requested = false;
         st.smart_failed = true;
         let immersion = rows(&st).into_iter().find(|r| r["key"] == "immersion").unwrap();
         assert_eq!(immersion["value"], 1);
-        assert!(immersion["hint"].as_str().unwrap().contains("重试"));
+        assert!(immersion["hint"].as_str().unwrap().contains("未生效"));
+        assert!(matches!(action(&st, "immersion_retry", 0), Some(Act::RetryImmersion)));
+        assert!(matches!(action(&st, "restore_taskbar", 0), Some(Act::RestoreTaskbar)));
         st.installed = false;
         assert!(action(&st, "autostart", 1).is_none());
         assert!(action(&st, "immersion", 1).is_none());
+        assert!(action(&st, "immersion_retry", 0).is_none());
+        assert!(action(&st, "restore_taskbar", 0).is_none());
     }
 
     #[test]
@@ -551,6 +612,12 @@ mod tests {
         }
         assert!(st.cfg.general.show_quota && !st.cfg.status.shows(Symbol::Sound));
         assert_eq!(st.cfg.bar.distance, 0.0);
+        apply(&mut st, "status_battery_percent", 0);
+        assert_eq!(st.cfg.status.battery_percent, Percentage::Never);
+        apply(&mut st, "status_battery_percent", 1);
+        assert_eq!(st.cfg.status.battery_percent, Percentage::Inside);
+        apply(&mut st, "status_battery_percent", 2);
+        assert_eq!(st.cfg.status.battery_percent, Percentage::Always);
         apply(&mut st, "classic_island", 1);
         apply(&mut st, "island_gap", 37);
         assert_eq!(st.cfg.general.island_gap, 37.0);

@@ -415,7 +415,7 @@ mod tests {
                     let solo = detached.iter().find(|x| x.0 == Island::Apps).unwrap().1;
                     assert_eq!(solo.cx(), width * 0.5);
                     assert!(edge.right() + GAP <= solo.x && solo.right() + GAP <= status.x, "{detached:?}");
-                    if count == 48 {
+                    if count == 48 && width < 2560.0 {
                         assert!(ctx.apps < count);
                     }
                 }

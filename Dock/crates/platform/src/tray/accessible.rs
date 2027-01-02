@@ -178,6 +178,36 @@ struct Reader {
     overflow: std::cell::RefCell<Option<(u32, IUIAutomationElement)>>,
 }
 
+fn is_system_tray_button(class: &str, id_marker: &str) -> bool {
+    let system = [
+        "chevron",
+        "overflow",
+        "hiddenicons",
+        "notificationcenter",
+        "clock",
+        "datetime",
+        "calendar",
+        "controlcenter",
+        "quicksettings",
+        "showdesktop",
+        "inputindicator",
+        "keyboard",
+        "taskview",
+        "language",
+        "network",
+        "volume",
+        "battery",
+        "powerbutton",
+        "microphone",
+        "location",
+        "windowssecurity",
+        "securityhealth",
+        "systemsettings",
+    ];
+    let honor_control_center = class == "systemtray.notifyiconview" && id_marker.contains("controlcentertrayui");
+    !honor_control_center && system.iter().any(|word| id_marker.contains(*word))
+}
+
 impl Reader {
     fn new() -> Result<Self> {
         unsafe {
@@ -349,33 +379,8 @@ impl Reader {
         if expands || class == "systemtray.accentbutton" {
             return false;
         }
-        let system = [
-            "chevron",
-            "overflow",
-            "hiddenicons",
-            "notificationcenter",
-            "clock",
-            "datetime",
-            "calendar",
-            "controlcenter",
-            "quicksettings",
-            "showdesktop",
-            "inputindicator",
-            "keyboard",
-            "taskview",
-            "language",
-            "network",
-            "volume",
-            "battery",
-            "powerbutton",
-            "microphone",
-            "location",
-            "windowssecurity",
-            "securityhealth",
-            "systemsettings",
-        ];
         let marker = normalized(&id);
-        if system.iter().any(|word| marker.contains(*word)) {
+        if is_system_tray_button(&class, &marker) {
             return false;
         }
         let apps = scan.apps;
@@ -394,6 +399,9 @@ impl Reader {
             "腾讯会议" | "tencentmeeting" => running(&["wemeetapp"]),
             "百度网盘" => running(&["baidunetdisk"]),
             "微软电脑管家" => running(&["mspcmanager"]),
+            "荣耀电脑管家" | "honorpcmanager" => running(&["pcmanagertray", "pcmanager"]),
+            "荣耀超级工作台" | "荣耀工作台" | "honorsuperworkstation" | "honorworkstation" => running(&["hnofficecentertray", "hnofficecenter"]),
+            "荣耀控制中心" | "honorcontrolcenter" => running(&["controlcentertrayui"]),
             "onedrive" | "microsoftonedrive" => running(&["onedrive"]),
             "microsoftteams" | "teams" => running(&["msteams", "teams"]),
             "googlechrome" => running(&["chrome"]),
@@ -605,10 +613,29 @@ fn colorful(p: &image::Pixels) -> bool {
     color > 0 && color * 20 >= visible
 }
 
+fn sibling_app_icon(path: &str) -> Option<Arc<image::Pixels>> {
+    let stem = util::file_stem(path).to_ascii_lowercase();
+    let candidates: &[&str] = match stem.as_str() {
+        "pcmanagertray" => &["PCManager.exe"],
+        "hnofficecentertray" => &["HnOfficeCenter.exe", "HnWorkStationLauncher.exe"],
+        _ => return None,
+    };
+    let exe = std::path::Path::new(path);
+    for name in candidates {
+        let candidate = exe.with_file_name(name);
+        if candidate.is_file() {
+            if let Some(icon) = local_icon(&candidate.to_string_lossy()) {
+                return Some(icon);
+            }
+        }
+    }
+    None
+}
+
 // Only the local executable identified by the running process. The Shell
 // can supply a full-color version at a larger size than ExtractIconExW.
 fn display_icon(path: &str, chat: bool) -> Option<Arc<image::Pixels>> {
-    let small = local_icon(path);
+    let small = local_icon(path).or_else(|| sibling_app_icon(path));
     if !chat || small.as_deref().is_some_and(colorful) || !fixed_drive(path) {
         return small;
     }
@@ -632,6 +659,9 @@ impl Scan<'_> {
                 "腾讯会议" | "tencentmeeting" => ("腾讯会议", &["wemeetapp"]),
                 "百度网盘" => ("百度网盘", &["baidunetdisk"]),
                 "微软电脑管家" => ("微软电脑管家", &["mspcmanager"]),
+                "荣耀电脑管家" | "honorpcmanager" => ("荣耀电脑管家", &["pcmanagertray", "pcmanager"]),
+                "荣耀超级工作台" | "荣耀工作台" | "honorsuperworkstation" | "honorworkstation" => ("荣耀超级工作台", &["hnofficecentertray", "hnofficecenter"]),
+                "荣耀控制中心" | "honorcontrolcenter" => ("荣耀控制中心", &["controlcentertrayui"]),
                 "windows安全中心" | "windowssecurity" => ("Windows 安全中心", &["securityhealthsystray"]),
                 "onedrive" | "microsoftonedrive" => ("OneDrive", &["onedrive"]),
                 "microsoftteams" | "teams" => ("Microsoft Teams", &["msteams", "teams"]),
@@ -676,6 +706,13 @@ mod tests {
         assert!(overflow_button("systemtray.normalbutton", "systemtrayicon", "show hidden icons"));
         assert!(!overflow_button("systemtray.notifyiconview", "systemtrayicon", "隐藏的图标菜单"));
         assert!(!overflow_button("systemtray.normalbutton", "systemtrayicon", "微信"));
+    }
+
+    #[test]
+    fn luma_honor_control_center_is_distinct_from_windows_shell_button() {
+        assert!(is_system_tray_button("systemtray.normalbutton", "controlcenterbutton"));
+        assert!(is_system_tray_button("systemtray.notifyiconview", "controlcenterbutton"));
+        assert!(!is_system_tray_button("systemtray.notifyiconview", "notifyicongeneratedaumidcontrolcentertrayuiexe"));
     }
     #[test]
     fn luma_tray_only_recognizes_chat_product_names() {
@@ -852,6 +889,9 @@ fn running_shortcuts(previous: &[Icon], mut apps: HashMap<String, u32>) -> Vec<I
             "onedrive" => ("OneDrive", None),
             "wemeetapp" => ("腾讯会议", None),
             "mspcmanager" => ("微软电脑管家", None),
+            "pcmanagertray" | "pcmanager" => ("荣耀电脑管家", None),
+            "hnofficecentertray" | "hnofficecenter" => ("荣耀超级工作台", None),
+            "controlcentertrayui" => ("荣耀控制中心", None),
             _ => ("", None),
         };
         let tip = if label.is_empty() { util::file_stem(&path) } else { label.to_string() };

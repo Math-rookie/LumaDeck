@@ -7,6 +7,8 @@
 /Dock/target/
 /Island/**/bin/
 /Island/**/obj/
+/Music/**/bin/
+/Music/**/obj/
 /tests/Installed test */
 LumaDeck-test-*/
 *.exe

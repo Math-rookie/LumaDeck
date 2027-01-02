@@ -1,6 +1,13 @@
-# LumaDeck 0.2.19
+# LumaDeck 0.2.20
 
-Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。两部分的许可和声明分别保留在 Dock 和 Island 目录中。
+Windows x64 独立安装版。底部 Dock 由 Rust 编写，基于 [Smooth 0.7.1](https://github.com/fursonek/smooth/tree/v0.7.1) 修改。顶部 WPF 组件从 [BrimDeck 1.4.4](https://github.com/MoFeng2223/BrimDeck/tree/v1.4.4) 的非官方精简版 Lite 1.4.4-lite.5 派生。按需打开的 3D 歌词大卡片与光影专注模式组件（Music 目录）基于开源项目 Melos（MIT 许可，Copyright 2026 AmorFate）适配。各部分的许可和声明分别保留在 Dock、Island 和 Music 目录中。
+
+## 0.2.20 更新要点
+
+- **智能沉浸模式自愈与守护恢复**　启动时自动检测原生任务栏、工作区和守护进程遗留异常并安全恢复，避免多版本冲突；守护进程意外退出后支持安全自愈；更新与异常退出时优先恢复原生任务栏与桌面工作区。
+- **荣耀电脑快捷托盘集成**　内置荣耀电脑管家、荣耀超级工作台、荣耀控制中心快捷入口，未安装的软件自动隐藏；支持在系统托盘展开面板与底部状态栏之间自由拖拽固定和实时预览。
+- **轻量音乐胶囊与桌面悬浮歌词**　常驻音乐胶囊与桌面歌词采用纯 Rust 轻量实现，支持自由左右拖动与暂停时平滑收起为同尺寸光碟圆钮；悬浮歌词支持锁定鼠标穿透（最大化时可悬停点小锁或按住 `Alt` 临时解锁），真正全屏下强制免打扰；需要时按需拉起 Melos 的 3D 歌词大卡片与 29 款光影专注模式，平时不额外常驻内存。
+- **界面与状态栏打磨**　启动台图标改为 Windows 四叶窗风格；电量百分比新增「不显示 / 电池内 / 电池外」三档设置；右下角状态栏图标间距更紧凑匀称，展开上三角按钮原地收窄；顶部灵动岛精简 AI 用量按钮的二次点击跳转交互。
 
 ## 空闲内存管理
 
@@ -182,7 +189,7 @@ ISCC.exe .\Installer\LumaDeck.iss
 更新客户端只接受此项目正式发布渠道的 Windows x64 版本。发布者使用 PowerShell 7 在原签名电脑、原 Windows 账户下运行下列命令。脚本只生成本地清单，不联网。正式发布时，标签使用 v 加三段版本号，安装包、签名清单和对应源码一同附在同一正式 Release 上。旧客户端仍需手动安装首个支持此功能的版本。
 
 ~~~powershell
-.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.19
+.\Installer\Sign-Update.ps1 -Installer .\outputs\LumaDeck-Setup.exe -Version 0.2.20
 dotnet run --project .\tests\UpdateChecks\UpdateChecks.csproj -c Release -- .\outputs\LumaDeck-Setup.exe
 ~~~
 

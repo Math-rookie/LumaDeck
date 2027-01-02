@@ -49,14 +49,15 @@ pub(crate) enum WindowCheck {
 fn local_panel(w: &What) -> bool {
     matches!(
         w,
-        What::Home
+        What::IslandHub
+            | What::Home
             | What::Quick(Quick::Bluetooth | Quick::Sound | Quick::Levels | Quick::Inputs | Quick::Power)
             | What::Calendar
             | What::Start
             | What::StartFolder(_)
             | What::Windows(_)
             | What::Widget(Island::Apps | Island::Memory | Island::Cpu | Island::Disk | Island::Tray | Island::Status | Island::Network)
-            | What::Settings(Page::General | Page::Look | Page::Bar | Page::Islands | Page::Apps | Page::Home | Page::Search)
+            | What::Settings(Page::General | Page::Look | Page::Bar | Page::Islands | Page::Apps | Page::Music | Page::Home | Page::Search | Page::Ai | Page::About)
             | What::Menu(
                 Menu::Bar
                     | Menu::App(_)
@@ -106,7 +107,22 @@ fn quick_destination(panel: &What, action: &Act) -> Option<&'static str> {
 }
 
 fn local_field(f: Field) -> bool {
-    matches!(f, Field::Search | Field::FolderName | Field::Agenda | Field::Timer | Field::Name | Field::Words | Field::Filter | Field::Find)
+    matches!(
+        f,
+        Field::Search
+            | Field::FolderName
+            | Field::Agenda
+            | Field::Timer
+            | Field::Name
+            | Field::Words
+            | Field::Filter
+            | Field::Find
+            | Field::PricingSearch
+            | Field::PriceModel
+            | Field::PriceIn
+            | Field::PriceOut
+            | Field::PriceCache
+    )
 }
 
 fn brings_nothing(a: &Act) -> bool {
@@ -561,6 +577,18 @@ impl App {
             Act::Tray(i) if (at.slot == Slot::Bar(Island::Status) && self.st.pinned_indices().contains(&i)) || (at.slot == Slot::Pop && self.panel() == Some(&What::Widget(Island::Tray))) => {
                 use smooth_platform::tray;
                 if let Some(icon) = self.st.tray.get(i).filter(|icon| icon.available() && tray::is_accessible(icon)).cloned() {
+                    let honor_direct = tray::app_path(&icon)
+                        .map(|p| util::file_stem(p).to_ascii_lowercase())
+                        .is_some_and(|stem| matches!(stem.as_str(), "pcmanagertray" | "hnofficecentertray"));
+                    if honor_direct {
+                        if let Some(app_id) = self.st.tray_matched_app(i) {
+                            self.close(false);
+                            if !self.quick_fixture() {
+                                self.app(&app_id, at.monitor);
+                            }
+                            return;
+                        }
+                    }
                     let (x, y) = util::cursor();
                     self.close(false);
                     if !self.quick_fixture() {
@@ -679,6 +707,157 @@ impl App {
             Act::SmartDock if chosen => {
                 self.close(false);
                 self.set_immersion(!self.st.smart_requested);
+            }
+            Act::RetryImmersion => {
+                self.close(false);
+                self.retry_immersion();
+            }
+            Act::MusicOpenPanel => {
+                let anchor = self.music_anchor_rect();
+                self.music.open_panel(&self.link, anchor);
+            }
+            Act::MusicOpenFocus => {
+                self.music.open_focus(&self.link);
+            }
+            Act::MusicOpenSettings => {
+                self.music.open_settings(&self.link);
+            }
+            Act::MusicResetGlobalPos => {
+                self.set(|c| c.general.music_global_pos = None);
+            }
+            Act::MusicResetDockPos => {
+                self.set(|c| c.general.music_dock_x = None);
+            }
+            Act::IslandTab(tab) => {
+                let need_open = self.panel() != Some(&What::IslandHub);
+                if self.st.island_tab != tab {
+                    self.st.island_tab = tab;
+                    if matches!(tab, IslandTab::Usage | IslandTab::Stats) {
+                        crate::jobs::reload_usage_history(&self.link);
+                    }
+                    self.sync_proc_net();
+                    self.demand();
+                    self.dirty |= topic::VIEW | topic::STATS | topic::LIMITS;
+                }
+                if need_open {
+                    self.open(What::IslandHub, None, None);
+                }
+            }
+            Act::MonitorSort(sort) => {
+                if self.st.monitor_sort != sort {
+                    self.st.monitor_sort = sort;
+                    self.sync_proc_net();
+                    self.demand();
+                    self.dirty |= topic::STATS | topic::VIEW;
+                }
+            }
+            Act::UsageFilter(filter) => {
+                self.st.usage_filter = filter;
+                if matches!(filter, smooth_core::ai_history::DateFilter::SingleDay(_)) {
+                    self.st.usage_calendar_open = false;
+                }
+                self.dirty |= topic::LIMITS | topic::VIEW;
+            }
+            Act::UsagePickMonth(delta) => {
+                let m = self.st.usage_calendar_month;
+                let (mut y, mut mo) = (m.y, m.m as i32 + delta);
+                while mo < 1 {
+                    y -= 1;
+                    mo += 12;
+                }
+                while mo > 12 {
+                    y += 1;
+                    mo -= 12;
+                }
+                self.st.usage_calendar_month = smooth_core::date::Date::new(y, mo as u8, 1);
+                self.dirty |= topic::VIEW;
+            }
+            Act::UsageToggleCalendar => {
+                self.st.usage_calendar_open = !self.st.usage_calendar_open;
+                self.dirty |= topic::VIEW;
+            }
+            Act::PricingRefresh => {
+                let today = crate::ai_usage::today_date();
+                self.st.pricing_status = "正在刷新在线模型价格表…".into();
+                crate::jobs::refresh_pricing(&self.link, format!("{}-{:02}-{:02}", today.y, today.m, today.d));
+                crate::jobs::reload_usage_history(&self.link);
+                self.dirty |= topic::VIEW;
+            }
+            Act::PricingToggleView(on) => {
+                let need_open = self.panel() != Some(&What::IslandHub);
+                self.st.island_tab = IslandTab::Stats;
+                self.st.pricing_view = on;
+                self.sync_proc_net();
+                self.demand();
+                self.dirty |= topic::VIEW | topic::LIMITS;
+                if need_open {
+                    self.open(What::IslandHub, None, None);
+                }
+            }
+            Act::PricingToggleAdd(open) => {
+                self.st.pricing_adding = open;
+                if open {
+                    self.set_field(Some(Field::PriceModel));
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::PricingSaveManual => {
+                let model = self.st.draft(Field::PriceModel).trim().to_string();
+                let inp = self.st.draft(Field::PriceIn).trim().parse::<f64>();
+                let out = self.st.draft(Field::PriceOut).trim().parse::<f64>();
+                let cache = self.st.draft(Field::PriceCache).trim();
+                let cache_val = if cache.is_empty() { None } else { cache.parse::<f64>().ok() };
+                if let (false, Ok(i_val), Ok(o_val)) = (model.is_empty(), inp, out) {
+                    if self.st.pricing.upsert_manual(&model, i_val, o_val, cache_val) {
+                        let _ = crate::ai_usage::save_manual_pricing(&self.st.pricing);
+                        self.st.pricing_status = format!("已保存自定义价格：{model}");
+                        self.st.pricing_adding = false;
+                        self.st.drafts.remove(&Field::PriceModel);
+                        self.st.drafts.remove(&Field::PriceIn);
+                        self.st.drafts.remove(&Field::PriceOut);
+                        self.st.drafts.remove(&Field::PriceCache);
+                    } else {
+                        self.st.pricing_status = "保存失败：请输入有效的模型 ID 和非负数字".into();
+                    }
+                } else {
+                    self.st.pricing_status = "保存失败：请填写模型 ID、输入和输出单价".into();
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::PricingDeleteManual(model) => {
+                if self.st.pricing.remove_manual(&model) {
+                    let _ = crate::ai_usage::save_manual_pricing(&self.st.pricing);
+                    self.st.pricing_status = format!("已删除自定义价格：{model}");
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::PricingEditModel(model) => {
+                if let Some(mp) = self.st.pricing.find(&model, None).cloned() {
+                    self.st.drafts.insert(Field::PriceModel, TextBox::new(&mp.model));
+                    self.st.drafts.insert(Field::PriceIn, TextBox::new(&format!("{:.4}", mp.prices.input * 1_000_000.0)));
+                    self.st.drafts.insert(Field::PriceOut, TextBox::new(&format!("{:.4}", mp.prices.output * 1_000_000.0)));
+                    let cache_s = mp.prices.cache_read.map_or(String::new(), |v| format!("{:.4}", v * 1_000_000.0));
+                    self.st.drafts.insert(Field::PriceCache, TextBox::new(&cache_s));
+                    self.st.pricing_adding = true;
+                    self.set_field(Some(Field::PriceIn));
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::ToggleAiReminder(idx) if idx < 4 => {
+                self.st.ai_reminders[idx] = !self.st.ai_reminders[idx];
+                let _ = crate::ai_usage::save_ai_reminder_enabled(self.st.ai_reminders);
+                self.chat_hint.ai.reload();
+                self.dirty |= topic::VIEW;
+            }
+            Act::BackupExport => {
+                crate::jobs::keep_settings(&self.link, self.st.cfg.clone());
+            }
+            Act::BackupImport => {
+                crate::jobs::load_settings(&self.link);
+            }
+            Act::RestoreTaskbar => {
+                self.close(false);
+                self.restore_taskbar();
             }
             Act::ShowTaskbar if chosen && self.st.trial_toggle => {
                 self.close(false);

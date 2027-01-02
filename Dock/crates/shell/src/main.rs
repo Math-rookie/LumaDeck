@@ -3,6 +3,7 @@ mod acts;
 mod ai;
 mod ai_codex;
 mod ai_gemini;
+mod ai_usage;
 mod app;
 mod ask;
 mod chat;
@@ -19,6 +20,8 @@ mod install;
 mod jobs;
 mod layout;
 mod local_quota;
+mod music;
+mod music_overlay;
 mod notice_clock;
 mod overlay;
 mod pick;
@@ -80,8 +83,9 @@ fn main() {
         }
         "--quit" => {
             if let Some(pid) = win::call(win::Call::Quit) {
-                guard::ended(pid, Duration::from_secs(8));
+                guard::ended(pid, Duration::from_secs(10));
             }
+            guard::wait_work_area_free(Duration::from_secs(5));
         }
         "--version" | "-h" | "--help" => {
             let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -93,6 +97,12 @@ fn main() {
 
 fn run(quiet_start: bool) {
     let since = Instant::now();
+    // Also block collision with older editions that predate the desktop mutex.
+    if win::there_any() {
+        if quiet_start || win::call(win::Call::Show).is_some() {
+            return;
+        }
+    }
     while !guard::alone() {
         // One that is about to end no longer answers. Then this one takes its place.
         if quiet_start || win::call(win::Call::Show).is_some() || since.elapsed() > Duration::from_secs(5) {

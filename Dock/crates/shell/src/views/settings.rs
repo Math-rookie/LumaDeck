@@ -19,8 +19,8 @@ const NAV: f32 = 216.0;
 const ROW_PAD: f32 = 16.0;
 const ROW_RADIUS: f32 = 14.0;
 
-// The standalone preview has one shared list for the sidebar, settings search and direct links.
-const PREVIEW_PAGES: [Page; 7] = [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Search];
+// Unified native pure-Rust settings sidebar pages (replacing the retired C# LumaIsland settings window).
+const PREVIEW_PAGES: [Page; 10] = [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Music, Page::Ai, Page::Home, Page::Search, Page::About];
 
 fn preview_page(p: Page) -> Page {
     if PREVIEW_PAGES.contains(&p) {
@@ -37,15 +37,16 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Bar => (g::BAR, "Dock 栏"),
         Page::Islands => (g::ISLANDS, "灵动岛"),
         Page::Apps => (g::APPS, "应用与窗口"),
+        Page::Music => (g::MUSIC, "音乐与歌词"),
         Page::Home => (g::HOME, "日历与计时"),
         Page::Quick => (g::SLIDERS, tr("Quick settings")),
         Page::Search => (g::SEARCH, "启动器"),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
-        Page::Ai => (g::BOLT, tr("AI limits")),
+        Page::Ai => (g::BOLT, "AI 用量与提醒"),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
-        Page::About => (g::INFO, tr("About")),
+        Page::About => (g::INFO, "关于与备份"),
     }
 }
 
@@ -381,6 +382,13 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "general.classic_island",
             "general.island_x",
             "general.island_gap",
+            "general.island_line_w",
+            "general.island_line_h",
+            "general.island_hover_delay_ms",
+            "general.island_monitor_tab",
+            "general.island_usage_tab",
+            "general.island_proc_net",
+            "general.island_live_quota",
             "general.show_load",
             "general.show_quota",
             "general.clock",
@@ -431,6 +439,13 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "switcher.place",
             "switcher.by_click",
             "switcher.this_screen",
+        ],
+        Page::Music => &[
+            "general.music_enabled",
+            "general.music_global_lyrics",
+            "general.music_global_locked",
+            "general.music_global_fullscreen",
+            "general.music_global_hover_fade",
         ],
         Page::Home => &[
             "general.week",
@@ -503,15 +518,16 @@ fn rows(l: &mut List, p: Page) {
         Page::Bar => bar(l),
         Page::Islands => islands(l),
         Page::Apps => apps(l),
+        Page::Music => music_page(l),
         Page::Home => home(l),
         Page::Quick => quick(l),
         Page::Search => search(l),
         Page::Alerts => alerts(l),
         Page::Keys => keys(l),
-        Page::Ai => ai(l),
+        Page::Ai => ai_native(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
-        Page::About => about(l),
+        Page::About => about_native(l),
     }
 }
 
@@ -682,7 +698,19 @@ fn bar(l: &mut List) {
     l.toggle("锁定图标位置", "禁止拖动图标排序", cfg.bar.locked, |c| c.bar.locked ^= true);
     l.section("Dock 状态区");
     l.toggle("时间与日历", "点击日期打开月历，合并布局沿用左侧时钟", cfg.status.shows(Symbol::Clock), |c| c.status.show(Symbol::Clock, !c.status.shows(Symbol::Clock)));
-    l.toggle("电量百分比", "显示充电状态，未检测到电池时隐藏", cfg.status.shows(Symbol::Battery), |c| c.status.show(Symbol::Battery, !c.status.shows(Symbol::Battery)));
+    l.toggle("电池图标", "显示充电状态，未检测到电池时隐藏", cfg.status.shows(Symbol::Battery), |c| c.status.show(Symbol::Battery, !c.status.shows(Symbol::Battery)));
+    if cfg.status.shows(Symbol::Battery) {
+        let bp = match cfg.status.battery_percent {
+            Percentage::Never => Percentage::Never,
+            Percentage::Inside => Percentage::Inside,
+            Percentage::Always | Percentage::Low => Percentage::Always,
+        };
+        l.pick(
+            "电池电量数值",
+            "不显示百分比、嵌在电池图标内，或显示在电池右侧",
+            picks!(bp, status.battery_percent; "不显示" => Percentage::Never, "电池内" => Percentage::Inside, "电池外" => Percentage::Always),
+        );
+    }
     l.toggle("网络状态", "显示连接类型，悬停查看联网状态", cfg.status.shows(Symbol::Network), |c| c.status.show(Symbol::Network, !c.status.shows(Symbol::Network)));
     l.toggle("音量状态", "点击调节音量或静音，滚轮可微调", cfg.status.shows(Symbol::Sound), |c| c.status.show(Symbol::Sound, !c.status.shows(Symbol::Sound)));
     l.section(tr("Icons of the apps"));
@@ -743,8 +771,69 @@ fn islands(l: &mut List) {
     l.section("灵动岛");
     island_controls(l, true);
     if uses_line(&l.ui.st.cfg.general) {
-        l.note("双击 LumaDeck.exe 可重新打开 LumaDeck 设置。");
+        let g = &l.ui.st.cfg.general;
+        l.section("顶部面板功能");
+        l.toggle("系统监控标签", "展示 CPU、内存、GPU、磁盘及进程占用排行", g.island_monitor_tab, |c| c.general.island_monitor_tab ^= true);
+        l.toggle("AI 用量标签", "展示 Codex / Antigravity 额度与历史 Token/费用统计", g.island_usage_tab, |c| c.general.island_usage_tab ^= true);
+        l.toggle("按进程实时网速", "仅在打开监控且切换到「网速」排行时启动采样（可能需要管理员权限）", g.island_proc_net, |c| c.general.island_proc_net ^= true);
+        l.button("顶部灵动岛面板", "立即展开系统监控、AI 用量、模型价格与日历计时", "打开面板", Act::Open(What::IslandHub));
     }
+}
+
+fn music_page(l: &mut List) {
+    let g = &l.ui.st.cfg.general;
+    l.section("底部音乐胶囊");
+    l.toggle("启用音乐胶囊与桌面歌词", "关闭后音乐功能完全不占内存", g.music_enabled, |c| c.general.music_enabled ^= true);
+    l.button("音乐胶囊位置", "拖动胶囊可自由横向调整（无吸附），点此恢复默认左下位置", "恢复默认", Act::MusicResetDockPos);
+    l.section("桌面悬浮歌词");
+    l.toggle("显示桌面歌词", "窗口最大化隐藏 Dock 时在底部正中显示纯文字渐变歌词", g.music_global_lyrics, |c| c.general.music_global_lyrics ^= true);
+    l.toggle("锁定歌词位置（鼠标穿透）", "锁定后悬停右侧小锁或按住 Alt+右键 可随时解锁拖动", g.music_global_locked, |c| c.general.music_global_locked ^= true);
+    l.toggle("全屏视频/游戏时显示歌词", "默认关闭，避免打扰全屏观影或游戏", g.music_global_fullscreen, |c| c.general.music_global_fullscreen ^= true);
+    l.toggle("鼠标移到锁定歌词上时自动变淡", "减少遮挡底层窗口文字或按钮", g.music_global_hover_fade, |c| c.general.music_global_hover_fade ^= true);
+    l.button("桌面歌词位置", "把已拖动过的歌词归位到底部正中", "归位到底部正中", Act::MusicResetGlobalPos);
+    l.section("按需高级音乐组件（平时占 0 MB 内存）");
+    l.button("3D 光学圆柱歌词大卡片", "按需唤起独立组件，关闭 15 秒后自动释放全部内存", "打开歌词大卡片", Act::MusicOpenPanel);
+    l.button("29 款动态光影专注模式", "全屏光影歌词氛围模式，退出后自动释放内存", "打开专注模式", Act::MusicOpenFocus);
+    l.button("Melos 高级设置", "调整双语歌词、源优先级、时间偏移与字体", "打开高级设置", Act::MusicOpenSettings);
+}
+
+fn ai_native(l: &mut List) {
+    let st = l.ui.st;
+    l.section("本地额度与历史");
+    l.toggle("显示 AI 用量与历史统计", "使用本地数据读取，不会弹窗要求登录账号", st.cfg.general.show_quota, |c| c.general.show_quota ^= true);
+    l.button("用量历史与日期筛选", "按今日 / 近 7 天 / 近 30 天 / 日历选日查看 Token 与估算费用", "打开 AI 用量", Act::IslandTab(IslandTab::Stats));
+    l.button("模型价格表", "搜索在线模型价格、刷新汇率或添加自定义单价", "打开模型价格", Act::PricingToggleView(true));
+    l.section("AI 完成消息提醒");
+    let names = [("Codex", "代码任务完成或需要确认时弹出提示"), ("Antigravity", "对话或工具任务结束时弹出提示"), ("DeepSeek", "桌面提醒开关"), ("Gemini", "桌面提醒开关")];
+    for (idx, (title, sub)) in names.into_iter().enumerate() {
+        l.switch(title, sub, st.ai_reminders[idx], Act::ToggleAiReminder(idx));
+    }
+}
+
+fn about_native(l: &mut List) {
+    let st = l.ui.st;
+    l.section("LumaDeck · 纯 Rust 轻量化版本");
+    let status = if st.smart_failed {
+        "智能沉浸未能正常接管，可点击右侧重试"
+    } else if st.smart_dock {
+        "智能沉浸运行正常（窗口最大化自动收起 Dock）"
+    } else if st.smart_requested {
+        "已开启智能沉浸偏好，等待桌面接管"
+    } else {
+        "智能沉浸未开启（保留原生任务栏）"
+    };
+    l.warn = st.smart_failed;
+    l.switch("智能沉浸模式", status, st.smart_requested, Act::SmartDock);
+    if st.smart_failed {
+        l.button("沉浸模式恢复", "重试接管桌面任务栏，或立即恢复 Windows 原生任务栏", "重试接管", Act::RetryImmersion);
+    }
+    l.button("恢复原生任务栏", "随时将底部任务栏恢复为 Windows 默认状态", "立即恢复", Act::RestoreTaskbar);
+    l.section("配置备份与迁移");
+    l.button("导出个人设置", "备份当前布局、图标固定、外观与托盘设置到文件", "导出…", Act::BackupExport);
+    l.button("导入个人设置", "从之前的备份文件恢复设置", "导入…", Act::BackupImport);
+    l.section("版本与退出");
+    l.row(&format!("LumaDeck v{}", Version::own()), "纯 Rust 原生架构 · 常驻零 WPF/C# 后台进程", 0.0);
+    l.button("退出 LumaDeck", "退出后自动恢复 Windows 原生任务栏", "退出程序", Act::Quit);
 }
 
 fn apps(l: &mut List) {
@@ -1393,7 +1482,7 @@ mod tests {
         let ctx = screen(1080.0);
         let nav = easel.draw(&st, ctx, (W, H), |ui| draw(ui, Page::Privacy));
         let pages = nav.spots.into_iter().filter_map(|s| if let Act::Open(What::Settings(p)) = s.act { Some(p) } else { None }).collect::<Vec<_>>();
-        assert_eq!(pages, [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Search]);
+        assert_eq!(pages, [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Music, Page::Ai, Page::Home, Page::Search, Page::About]);
         let fallback = easel.draw(&st, ctx, (W - NAV, H), |ui| body(ui, Page::About));
         assert!(fallback.spots.iter().any(|s| matches!(s.act, Act::Quit)));
         assert!(at_rest().iter().all(|(r, _)| *r != AtRest::Weather));
@@ -1414,6 +1503,13 @@ mod tests {
             "general.name",
             "general.smart_immersion",
             "general.welcomed",
+            "general.music_dock_x",
+            "general.music_global_pos",
+            "bar.honor_tray_seeded",
+            "general.dock_rules",
+            "general.input_status",
+            "general.desktop_corner",
+            "general.recent_items",
             "games.exes",
             "bar.pins",
             "bar.start_pins",

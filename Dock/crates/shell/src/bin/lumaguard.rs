@@ -3,6 +3,7 @@
 
 use smooth_platform::{taskbar, util, wins};
 use std::io::{self, BufRead, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -22,6 +23,32 @@ struct Request {
     tray: isize,
     explorer: u32,
     attached: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    Start(Request),
+    Recover { pid: u32, allow_legacy: bool },
+}
+
+fn parse_command(line: &str) -> Option<Command> {
+    if !line.ends_with('\n') {
+        return None;
+    }
+    let mut args = line.split_ascii_whitespace();
+    match args.next()? {
+        "start" => parse(line).map(Command::Start),
+        "recover" => {
+            let pid = args.next()?.parse().ok()?;
+            let allow_legacy = match args.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            (args.next().is_none() && pid != 0).then_some(Command::Recover { pid, allow_legacy })
+        }
+        _ => None,
+    }
 }
 
 fn parse(line: &str) -> Option<Request> {
@@ -62,28 +89,144 @@ fn owner(h: HWND) -> u32 {
     id
 }
 
-fn authenticate(q: Request) -> Option<(Handle, Handle, Handle)> {
+fn lease_path() -> PathBuf {
+    util::data_dir().join("immersion-lease.txt")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LeaseRecord {
+    tray: isize,
+    explorer: u32,
+    dpi: u32,
+    screen: RECT,
+    bar: RECT,
+    before: RECT,
+    ours: RECT,
+    hide_sent: bool,
+}
+
+fn fmt_rect(r: RECT) -> String {
+    format!("{},{},{},{}", r.left, r.top, r.right, r.bottom)
+}
+
+fn parse_rect(s: &str) -> Option<RECT> {
+    let mut parts = s.split(',');
+    let left = parts.next()?.parse().ok()?;
+    let top = parts.next()?.parse().ok()?;
+    let right = parts.next()?.parse().ok()?;
+    let bottom = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && left < right && top < bottom).then_some(RECT { left, top, right, bottom })
+}
+
+impl LeaseRecord {
+    fn format(&self) -> String {
+        format!(
+            "version=1\ntray={}\nexplorer={}\ndpi={}\nscreen={}\nbar={}\nbefore={}\nours={}\nhide_sent={}\n",
+            self.tray,
+            self.explorer,
+            self.dpi,
+            fmt_rect(self.screen),
+            fmt_rect(self.bar),
+            fmt_rect(self.before),
+            fmt_rect(self.ours),
+            u8::from(self.hide_sent)
+        )
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut version = false;
+        let mut tray = None;
+        let mut explorer = None;
+        let mut dpi = None;
+        let mut screen = None;
+        let mut bar = None;
+        let mut before = None;
+        let mut ours = None;
+        let mut hide_sent = None;
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { return None };
+            match k.trim() {
+                "version" if v.trim() == "1" => version = true,
+                "tray" => tray = v.trim().parse::<isize>().ok().filter(|&x| x > 0),
+                "explorer" => explorer = v.trim().parse::<u32>().ok().filter(|&x| x != 0),
+                "dpi" => dpi = v.trim().parse::<u32>().ok().filter(|&d| (96..=768).contains(&d)),
+                "screen" => screen = parse_rect(v.trim()),
+                "bar" => bar = parse_rect(v.trim()),
+                "before" => before = parse_rect(v.trim()),
+                "ours" => ours = parse_rect(v.trim()),
+                "hide_sent" => {
+                    hide_sent = match v.trim() {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !version {
+            return None;
+        }
+        Some(Self { tray: tray?, explorer: explorer?, dpi: dpi?, screen: screen?, bar: bar?, before: before?, ours: ours?, hide_sent: hide_sent? })
+    }
+}
+
+fn save_lease(record: &LeaseRecord) -> bool {
+    let path = lease_path();
+    let Some(parent) = path.parent() else { return false };
+    let tmp = parent.join(format!("immersion-lease.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, record.format()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return std::fs::write(&path, record.format()).is_ok();
+    }
+    true
+}
+
+fn load_lease() -> Option<LeaseRecord> {
+    let text = std::fs::read_to_string(lease_path()).ok()?;
+    LeaseRecord::parse(&text)
+}
+
+fn clear_lease() {
+    let _ = std::fs::remove_file(lease_path());
+}
+
+fn explorer_path() -> Option<String> {
+    let mut dir = [0u16; 512];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut dir)) } as usize;
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16(dir.get(..len)?).ok()? + "\\explorer.exe")
+}
+
+fn authenticate_parent(pid: u32) -> Option<(Handle, Handle)> {
     unsafe {
-        let parent = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, q.pid).ok()?);
-        let explorer = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, q.explorer).ok()?);
+        let parent = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok()?);
         let exe = std::env::current_exe().ok()?.with_file_name("LumaDeck.exe");
         let home = HSTRING::from(util::data_dir().as_os_str());
         let host = FindWindowW(w!("LumaDeckHost"), &home).ok()?;
-        let mut dir = [0u16; 512];
-        let len = GetSystemWindowsDirectoryW(Some(&mut dir)) as usize;
-        let shell = String::from_utf16(dir.get(..len)?).ok()? + "\\explorer.exe";
-        if len == 0
-            || owner(host) != q.pid
-            || util::ancestry(std::process::id()).get(1) != Some(&q.pid)
-            || !util::process_path(q.pid)?.eq_ignore_ascii_case(exe.to_str()?)
-            || !util::process_path(q.explorer)?.eq_ignore_ascii_case(&shell)
-            || !parent.live()
-            || !explorer.live()
-        {
+        if owner(host) != pid || util::ancestry(std::process::id()).get(1) != Some(&pid) || !util::process_path(pid)?.eq_ignore_ascii_case(exe.to_str()?) || !parent.live() {
             return None;
         }
         let lock = Handle(CreateMutexW(None, false, w!("Local\\LumaDeck-WorkArea")).ok()?);
-        (GetLastError() != ERROR_ALREADY_EXISTS).then_some((parent, explorer, lock))
+        (GetLastError() != ERROR_ALREADY_EXISTS).then_some((parent, lock))
+    }
+}
+
+fn authenticate(q: Request) -> Option<(Handle, Handle, Handle)> {
+    let (parent, lock) = authenticate_parent(q.pid)?;
+    unsafe {
+        let explorer = Handle(OpenProcess(PROCESS_SYNCHRONIZE, false, q.explorer).ok()?);
+        let shell = explorer_path()?;
+        if !util::process_path(q.explorer)?.eq_ignore_ascii_case(&shell) || !explorer.live() {
+            return None;
+        }
+        Some((parent, explorer, lock))
     }
 }
 
@@ -174,6 +317,8 @@ struct Session {
     explorer: Handle,
     _lock: Handle,
     display: util::Monitor,
+    dpi: u32,
+    screen: RECT,
     bar: RECT,
     before: RECT,
     ours: RECT,
@@ -199,7 +344,11 @@ impl Session {
         }
         let screen = RECT { left: display.x, top: display.y, right: display.x + display.w, bottom: display.y + display.h };
         let ours = target(screen, before, bar, dpi)?;
-        Some(Self { q, parent, explorer, _lock: lock, display, bar, before, ours, hide_sent: false, wrote: false })
+        Some(Self { q, parent, explorer, _lock: lock, display, dpi, screen, bar, before, ours, hide_sent: false, wrote: false })
+    }
+
+    fn record(&self, hide_sent: bool) -> LeaseRecord {
+        LeaseRecord { tray: self.q.tray, explorer: self.q.explorer, dpi: self.dpi, screen: self.screen, bar: self.bar, before: self.before, ours: self.ours, hide_sent }
     }
 
     fn same_display(&self) -> bool {
@@ -215,8 +364,12 @@ impl Session {
             if !self.parent.live() || !self.explorer.live() || !self.same_display() || area(self.display.id) != Some(self.before) || current(self.q) != Some((self.bar, true)) {
                 return false;
             }
+            if !save_lease(&self.record(true)) {
+                return false;
+            }
             self.hide_sent = unsafe { ShowWindowAsync(util::hwnd(self.q.tray), SW_HIDE).as_bool() };
             if !self.hide_sent {
+                clear_lease();
                 return false;
             }
             for _ in 0..35 {
@@ -227,6 +380,9 @@ impl Session {
             }
         }
         if !self.active(self.before) {
+            return false;
+        }
+        if self.q.attached && !save_lease(&self.record(false)) {
             return false;
         }
         self.wrote = set_area(self.ours, self.display.id);
@@ -268,16 +424,144 @@ impl Session {
                 }
                 std::thread::sleep(Duration::from_millis(25));
                 if current(self.q).is_some_and(|(_, v)| v) {
+                    if ok {
+                        clear_lease();
+                    }
                     return ok;
                 }
             }
             return false;
         }
-        ok && !self.hide_sent
+        let clean = ok && !self.hide_sent;
+        if clean {
+            clear_lease();
+        }
+        clean
     }
 }
 
-fn receive() -> Option<(Session, Receiver<()>)> {
+fn legacy_rescue_target(screen: RECT, work: RECT, bar: RECT, dpi: u32) -> Option<RECT> {
+    let depth = (bar.bottom as i64 - bar.top as i64) * 96;
+    let d = i64::from(dpi);
+    if !(96..=768).contains(&dpi) || !(24 * d..=96 * d).contains(&depth) || work != screen || bar.left != screen.left || bar.right != screen.right || bar.bottom != screen.bottom {
+        return None;
+    }
+    Some(RECT { bottom: bar.top, ..screen })
+}
+
+fn legacy_status_allows_rescue() -> bool {
+    let Ok(text) = std::fs::read_to_string(util::data_dir().join("immersion-status.txt")) else { return false };
+    matches!(text.trim(), "active" | "unavailable" | "retrying")
+}
+
+fn show_taskbar_until_visible(tray: HWND, expected_pid: u32) -> bool {
+    for attempt in 0..40 {
+        unsafe {
+            if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(tray) || owner(tray) != expected_pid {
+                return false;
+            }
+            if attempt % 15 == 0 {
+                let _ = ShowWindowAsync(tray, SW_SHOWNA);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        if unsafe { IsWindowVisible(tray).as_bool() } {
+            return true;
+        }
+    }
+    false
+}
+
+fn recover_orphan(allow_legacy: bool) -> &'static [u8] {
+    let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let auto_hide = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) & ABS_AUTOHIDE as usize != 0 };
+    if auto_hide {
+        clear_lease();
+        return b"clean\n";
+    }
+    let Some(display) = util::monitors().into_iter().find(|m| m.primary) else { return b"conflict\n" };
+    let screen = RECT { left: display.x, top: display.y, right: display.x + display.w, bottom: display.y + display.h };
+    let dpi = unsafe { GetDpiForSystem() };
+
+    if let Some(rec) = load_lease() {
+        let tray = util::hwnd(rec.tray);
+        let mut live_bar = RECT::default();
+        let tray_ok = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(tray) && owner(tray) == rec.explorer && GetWindowRect(tray, &mut live_bar).is_ok() && live_bar == rec.bar };
+        if screen != rec.screen || dpi != rec.dpi || !tray_ok {
+            clear_lease();
+            return b"clean\n";
+        }
+        let mut changed = false;
+        let mut area_ok = true;
+        let now_area = area(display.id);
+        if now_area == Some(rec.ours) {
+            area_ok = false;
+            for _ in 0..4 {
+                match decide(true, area(display.id), rec.before, rec.ours) {
+                    Restore::Done => {
+                        area_ok = true;
+                        break;
+                    }
+                    Restore::Conflict => break,
+                    Restore::Write => {
+                        set_area(rec.before, display.id);
+                        changed = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            area_ok |= area(display.id) == Some(rec.before);
+        } else if now_area != Some(rec.before) {
+            area_ok = false;
+        }
+        let mut vis_ok = true;
+        if rec.hide_sent && unsafe { !IsWindowVisible(tray).as_bool() } {
+            changed = true;
+            vis_ok = show_taskbar_until_visible(tray, rec.explorer);
+        }
+        if area_ok && vis_ok {
+            clear_lease();
+            return if changed { b"recovered\n" } else { b"clean\n" };
+        }
+        return b"conflict\n";
+    }
+
+    if !allow_legacy || !legacy_status_allows_rescue() {
+        return b"clean\n";
+    }
+    let Some(shell) = explorer_path() else { return b"clean\n" };
+    let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else { return b"clean\n" };
+    let pid = owner(tray);
+    if pid == 0 || !util::process_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(&shell)) {
+        return b"clean\n";
+    }
+    let visible = unsafe { IsWindowVisible(tray).as_bool() };
+    if visible {
+        return b"clean\n";
+    }
+    let mut bar = RECT::default();
+    if unsafe { GetWindowRect(tray, &mut bar).is_err() } {
+        return b"clean\n";
+    }
+    let Some(work) = area(display.id) else { return b"clean\n" };
+    let Some(before) = legacy_rescue_target(screen, work, bar, dpi) else { return b"clean\n" };
+    let _ = set_area(before, display.id);
+    let area_ok = area(display.id) == Some(before);
+    let vis_ok = show_taskbar_until_visible(tray, pid);
+    if area_ok && vis_ok {
+        let _ = std::fs::write(util::data_dir().join("immersion-status.txt"), "recovered");
+        b"recovered\n"
+    } else {
+        b"conflict\n"
+    }
+}
+
+enum Received {
+    Start(Session, Receiver<()>),
+    Recover { _parent: Handle, _lock: Handle, allow_legacy: bool },
+}
+
+fn receive() -> Option<Received> {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         if !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_SYSTEM_AWARE).as_bool()
@@ -289,16 +573,24 @@ fn receive() -> Option<(Session, Receiver<()>)> {
     }
     let mut line = String::new();
     io::stdin().lock().take(128).read_line(&mut line).ok()?;
-    let session = Session::new(parse(&line)?)?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .spawn(move || {
-            // EOF, stop, malformed input and a broken pipe all end the lease.
-            let _ = io::stdin().lock().take(32).read_until(b'\n', &mut Vec::new());
-            let _ = tx.send(());
-        })
-        .ok()?;
-    Some((session, rx))
+    match parse_command(&line)? {
+        Command::Start(req) => {
+            let session = Session::new(req)?;
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    // EOF, stop, malformed input and a broken pipe all end the lease.
+                    let _ = io::stdin().lock().take(32).read_until(b'\n', &mut Vec::new());
+                    let _ = tx.send(());
+                })
+                .ok()?;
+            Some(Received::Start(session, rx))
+        }
+        Command::Recover { pid, allow_legacy } => {
+            let (parent, lock) = authenticate_parent(pid)?;
+            Some(Received::Recover { _parent: parent, _lock: lock, allow_legacy })
+        }
+    }
 }
 
 fn reply(line: &[u8]) -> bool {
@@ -307,25 +599,38 @@ fn reply(line: &[u8]) -> bool {
 }
 
 fn main() -> ExitCode {
-    let Some((mut session, stop)) = receive() else {
+    let Some(received) = receive() else {
         reply(b"error\n");
         return ExitCode::FAILURE;
     };
-    let pending = || matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
-    let started = pending() && session.acquire() && pending() && reply(b"ready\n");
-    if started {
-        while matches!(stop.recv_timeout(Duration::from_millis(400)), Err(RecvTimeoutError::Timeout)) && session.active(session.ours) {}
-    }
-    let restored = session.restore();
-    if !started {
-        reply(b"error\n");
-    }
-    if !restored {
-        ExitCode::from(2)
-    } else if !started {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+    match received {
+        Received::Recover { allow_legacy, .. } => {
+            let result = recover_orphan(allow_legacy);
+            reply(result);
+            if result == b"conflict\n" {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Received::Start(mut session, stop) => {
+            let pending = || matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
+            let started = pending() && session.acquire() && pending() && reply(b"ready\n");
+            if started {
+                while matches!(stop.recv_timeout(Duration::from_millis(400)), Err(RecvTimeoutError::Timeout)) && session.active(session.ours) {}
+            }
+            let restored = session.restore();
+            if !started {
+                reply(b"error\n");
+            }
+            if !restored {
+                ExitCode::from(2)
+            } else if !started {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
     }
 }
 
@@ -361,5 +666,33 @@ mod tests {
         assert_eq!(decide(false, Some(SCREEN), BEFORE, SCREEN), Restore::Conflict);
         assert_eq!(decide(true, None, BEFORE, SCREEN), Restore::Conflict);
         assert_eq!(decide(true, Some(RECT { top: 60, ..SCREEN }), BEFORE, SCREEN), Restore::Conflict);
+    }
+
+    #[test]
+    fn luma_guard_parses_recover_command() {
+        assert_eq!(parse_command("recover 42 1\n"), Some(Command::Recover { pid: 42, allow_legacy: true }));
+        assert_eq!(parse_command("recover 42 0\n"), Some(Command::Recover { pid: 42, allow_legacy: false }));
+        for bad in ["recover 0 1\n", "recover 42 2\n", "recover 42 1 extra\n", "recover 42 1", "other 42 1\n"] {
+            assert!(parse_command(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn luma_guard_lease_round_trip_and_strict_validation() {
+        let rec = LeaseRecord { tray: 65874, explorer: 11916, dpi: 192, screen: SCREEN, bar: BAR, before: BEFORE, ours: SCREEN, hide_sent: true };
+        let text = rec.format();
+        assert_eq!(LeaseRecord::parse(&text), Some(rec));
+        assert!(LeaseRecord::parse(&text.replace("version=1", "version=2")).is_none());
+        assert!(LeaseRecord::parse(&text.replace("hide_sent=1", "hide_sent=yes")).is_none());
+        assert!(LeaseRecord::parse(&format!("{text}extra=1\n")).is_none());
+        assert!(LeaseRecord::parse(&text.replace("tray=65874\n", "")).is_none());
+    }
+
+    #[test]
+    fn luma_guard_legacy_rescue_geometry_validation() {
+        assert_eq!(legacy_rescue_target(SCREEN, SCREEN, BAR, 192), Some(BEFORE));
+        assert_eq!(legacy_rescue_target(SCREEN, BEFORE, BAR, 192), None);
+        assert_eq!(legacy_rescue_target(SCREEN, SCREEN, RECT { right: 1200, ..BAR }, 192), None);
+        assert_eq!(legacy_rescue_target(SCREEN, SCREEN, RECT { top: 1500, ..BAR }, 192), None);
     }
 }

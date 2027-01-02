@@ -197,9 +197,9 @@ impl Motion {
         self.time(140.0)
     }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
-    /// what is close swings the most, so the bar looks fullest where the pointer is.
+    /// what is close swings slightly more while keeping a restrained micro-settle.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
+        self.spring(24.0 + 3.0 * near, 0.90 - 0.12 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
@@ -344,6 +344,14 @@ mod tests {
         assert!(m.wave(0.0).is_zero() && m.wave(-5.0).is_zero());
         assert!(m.wave(100.0) < m.wave(300.0) && m.wave(1e6) <= Duration::from_millis(121));
         assert!(m.emerge(1.0).unwrap().overshoot() > m.emerge(0.0).unwrap().overshoot());
+    }
+
+    #[test]
+    fn luma_emerge_stays_restrained_without_jelly_overshoot() {
+        let m = Motion::default();
+        let peak = m.emerge(1.0).unwrap().overshoot();
+        assert!(peak > 0.005 && peak <= 0.03, "unexpected overshoot: {peak}");
+        assert!(m.emerge(0.0).unwrap().overshoot() < peak);
     }
 
     #[test]

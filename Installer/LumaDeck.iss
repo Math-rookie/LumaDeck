@@ -1,4 +1,4 @@
-﻿#define MyVersion "0.2.19"
+﻿#define MyVersion "0.2.20"
 
 [Setup]
 AppId=LumaDeck
@@ -59,6 +59,7 @@ Source: "payload\Island\ThirdPartyNotices.txt"; DestDir: "{app}\Island"; Flags: 
 Source: "payload\Island\en\*.resources.dll"; DestDir: "{app}\Island\en"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "payload\Island\zh-Hans\*.resources.dll"; DestDir: "{app}\Island\zh-Hans"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "payload\Island\zh-Hant\*.resources.dll"; DestDir: "{app}\Island\zh-Hant"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "payload\Music\*"; DestDir: "{app}\Music"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "payload\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -150,6 +151,20 @@ begin
               SW_SHOWNORMAL, ewNoWait, Code) then Log('Could not restart LumaDeck.');
 end;
 
+function WaitWorkAreaReleased(): Boolean;
+var
+  N: Integer;
+begin
+  Result := False;
+  for N := 0 to 60 do begin
+    if not CheckForMutexes('Local\LumaDeck-WorkArea') then begin
+      Result := True;
+      exit;
+    end;
+    Sleep(100);
+  end;
+end;
+
 function StopOwnCopy(): Boolean;
 var
   Exe, Home: String;
@@ -157,20 +172,20 @@ var
 begin
   Exe := ExpandConstant('{app}\LumaDeck.exe');
   Home := ExpandConstant('{app}\LumaDeck.data');
-  Result := True;
-  if FindWindowByWindowName(Home) = 0 then exit;
   Result := False;
-  if not FileExists(ExpandConstant('{app}\LumaDeck.install')) then exit;
-  if not Exec(Exe, '--quit', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then exit;
-  if Code <> 0 then exit;
-  for N := 0 to 60 do begin
-    if FindWindowByWindowName(Home) = 0 then begin
-      Sleep(400);
-      Result := True;
-      exit;
+  if FindWindowByWindowName(Home) <> 0 then begin
+    if not FileExists(ExpandConstant('{app}\LumaDeck.install')) then exit;
+    if not Exec(Exe, '--quit', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then exit;
+    if Code <> 0 then exit;
+    for N := 0 to 100 do begin
+      if FindWindowByWindowName(Home) = 0 then break;
+      Sleep(100);
     end;
-    Sleep(100);
+    if FindWindowByWindowName(Home) <> 0 then exit;
   end;
+  if not WaitWorkAreaReleased() then exit;
+  Sleep(250);
+  Result := True;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

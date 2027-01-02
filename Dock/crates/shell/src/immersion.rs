@@ -29,6 +29,63 @@ pub struct Control {
     pub show_after_release: bool,
     retries: usize,
     healthy_since: Option<Instant>,
+    recovered_this_cycle: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Recovery {
+    Clean,
+    Recovered,
+    Busy,
+    Failed,
+}
+
+pub fn has_orphan_lease() -> bool {
+    util::data_dir().join("immersion-lease.txt").is_file()
+}
+
+pub fn has_legacy_orphan_marker() -> bool {
+    std::fs::read_to_string(util::data_dir().join("immersion-status.txt")).is_ok_and(|s| matches!(s.trim(), "active" | "unavailable" | "retrying"))
+}
+
+pub fn recover_orphan(allow_legacy: bool) -> Recovery {
+    let Ok(exe) = std::env::current_exe().map(|p| p.with_file_name("LumaGuard.exe")) else { return Recovery::Failed };
+    let Some(dir) = exe.parent() else { return Recovery::Failed };
+    let Ok(mut child) = Command::new(&exe)
+        .current_dir(dir)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Recovery::Failed;
+    };
+    let Some(stdout) = child.stdout.take() else { return Recovery::Failed };
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new().name("work-area-recover".into()).spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    if let Some(mut input) = child.stdin.take() {
+        let _ = writeln!(input, "recover {} {}", std::process::id(), u8::from(allow_legacy));
+        let _ = input.flush();
+    }
+    let reply = rx.recv_timeout(Duration::from_millis(3500)).unwrap_or_default();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    match reply.trim() {
+        "recovered" => Recovery::Recovered,
+        "clean" => Recovery::Clean,
+        "conflict" => Recovery::Busy,
+        _ => Recovery::Failed,
+    }
 }
 
 struct Lease {
@@ -96,6 +153,18 @@ impl Control {
     pub fn reset_retries(&mut self) {
         self.retries = 0;
         self.healthy_since = None;
+        self.recovered_this_cycle = false;
+    }
+
+    pub fn recover_if_needed(&mut self, allow_legacy: bool) -> Recovery {
+        if self.fixture || self.engaged() {
+            return Recovery::Clean;
+        }
+        if has_orphan_lease() || (allow_legacy && has_legacy_orphan_marker()) {
+            recover_orphan(allow_legacy)
+        } else {
+            Recovery::Clean
+        }
     }
 
     fn recover(&mut self, phase: Phase, enabled: bool, now: Instant) -> Phase {
@@ -106,6 +175,7 @@ impl Control {
             // a never-ending cycle of hiding and restoring the taskbar.
             if now.duration_since(*self.healthy_since.get_or_insert(now)) >= Duration::from_secs(30) {
                 self.retries = 0;
+                self.recovered_this_cycle = false;
             }
         } else if phase == Phase::Failed {
             self.healthy_since = None;
@@ -145,6 +215,10 @@ impl Control {
             }
         }
         if self.lease.is_none() && active {
+            if attached.is_none() && !self.recovered_this_cycle && TrialBar::primary().and_then(|b| b.visible()) == Some(false) && (has_orphan_lease() || has_legacy_orphan_marker()) {
+                self.recovered_this_cycle = true;
+                let _ = recover_orphan(true);
+            }
             self.lease = Lease::start(attached);
             if self.lease.is_none() {
                 return Phase::Failed;
@@ -172,14 +246,18 @@ impl Control {
     }
 
     pub fn finish(&mut self) {
-        let Some(mut lease) = self.lease.take() else { return };
-        lease.stop();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if !matches!(lease.child.try_wait(), Ok(None)) {
-                break;
+        if let Some(mut lease) = self.lease.take() {
+            lease.stop();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if !matches!(lease.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
             }
-            std::thread::sleep(Duration::from_millis(30));
+        }
+        if !self.fixture && has_orphan_lease() {
+            let _ = recover_orphan(false);
         }
         // Never terminate a restorer. It can finish independently after UI exit.
     }
@@ -268,5 +346,15 @@ mod tests {
         assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(RETRY_MS[0]));
         assert_eq!(c.recover(Phase::Idle, false, t), Phase::Idle);
         assert_eq!(c.recover(Phase::Failed, true, t), Phase::Retrying(RETRY_MS[0]));
+    }
+
+    #[test]
+    fn luma_immersion_recovery_flag_resets_after_healthy_window() {
+        let mut c = Control { recovered_this_cycle: true, ..Default::default() };
+        let t = Instant::now();
+        c.recover(Phase::Active, true, t);
+        assert!(c.recovered_this_cycle);
+        c.recover(Phase::Active, true, t + Duration::from_secs(31));
+        assert!(!c.recovered_this_cycle);
     }
 }
